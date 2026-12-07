@@ -1,5 +1,7 @@
 /target
 /dist
+libs/*.dll
+libs/*.a
 **/*.rs.bk
 Cargo.lock.bak
 
