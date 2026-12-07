@@ -26,6 +26,7 @@ use crate::playback::manager::{PlaybackManager, PlaybackState};
 use crate::playback::search::{CalendarCache, CalendarCacheKey};
 use crate::playback::timeline::LocalDayWindow;
 use crate::providers::manual::ManualChannelSpec;
+use crate::storage::repositories::CryptoMode;
 use crate::ui::theme::{
     ACCENT_BLUE, BG_CANVAS, BG_SURFACE, BORDER_SUBTLE, STATUS_ERR, STATUS_MUTED, STATUS_OK,
     STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, primary_button, status_pill,
@@ -114,6 +115,13 @@ pub struct HikViewApp {
     show_about: bool,
     sidebar_visible: bool,
     logo_tex: Option<egui::TextureHandle>,
+    unlock_password_input: String,
+    unlock_error: Option<String>,
+    confirm_forgot_master: bool,
+    security_cur_pw: String,
+    security_new_pw: String,
+    security_confirm_pw: String,
+    security_feedback: Option<(bool, String)>,
     theme_applied: bool,
 }
 
@@ -140,6 +148,13 @@ impl HikViewApp {
             show_about: false,
             sidebar_visible: true,
             logo_tex: None,
+            unlock_password_input: String::new(),
+            unlock_error: None,
+            confirm_forgot_master: false,
+            security_cur_pw: String::new(),
+            security_new_pw: String::new(),
+            security_confirm_pw: String::new(),
+            security_feedback: None,
             theme_applied: false,
         }
     }
@@ -246,6 +261,8 @@ impl HikViewApp {
                     status_pill(ui, &format!("v{APP_VERSION}"), STATUS_MUTED);
                     let (mode_label, mode_color) = if self.show_about {
                         ("ABOUT", ACCENT_BLUE)
+                    } else if self.controller.is_locked {
+                        ("LOCKED", STATUS_WARN)
                     } else if self.nvr_form.is_some() {
                         ("NVR CONFIG", ACCENT_BLUE)
                     } else if self.playback_camera_id.is_some() {
@@ -1565,6 +1582,116 @@ impl HikViewApp {
                     });
 
                 ui.separator();
+                ui.label(
+                    egui::RichText::new("SECURITY (MASTER PASSWORD)")
+                        .size(11.5)
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                let mode_text = match self.controller.crypto_mode {
+                    CryptoMode::Automatic => "Current mode: Automatic (master.key)",
+                    CryptoMode::Secure => "Current mode: Secure (Master Password + Argon2id)",
+                };
+                ui.label(mode_text);
+
+                if !self.controller.is_locked {
+                    egui::Grid::new("security_pw_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            if self.controller.crypto_mode == CryptoMode::Secure {
+                                ui.label("Current Password:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.security_cur_pw)
+                                        .password(true),
+                                );
+                                ui.end_row();
+                            }
+
+                            ui.label("New Password:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.security_new_pw)
+                                    .password(true),
+                            );
+                            ui.end_row();
+
+                            ui.label("Confirm Password:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.security_confirm_pw)
+                                    .password(true),
+                            );
+                            ui.end_row();
+                        });
+
+                    if let Some((is_err, msg)) = &self.security_feedback {
+                        ui.colored_label(if *is_err { STATUS_ERR } else { STATUS_OK }, msg);
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        if self.controller.crypto_mode == CryptoMode::Automatic {
+                            if primary_button(ui, "Set Master Password").clicked() {
+                                if self.security_new_pw != self.security_confirm_pw {
+                                    self.security_feedback =
+                                        Some((true, "Passwords do not match".to_string()));
+                                } else {
+                                    let pw = SecretString::from(self.security_new_pw.clone());
+                                    match self.controller.enable_secure_mode(pw) {
+                                        Ok(()) => {
+                                            self.security_new_pw.clear();
+                                            self.security_confirm_pw.clear();
+                                            self.security_feedback = Some((
+                                                false,
+                                                "Master Password enabled (Secure Mode)".to_string(),
+                                            ));
+                                        }
+                                        Err(e) => self.security_feedback = Some((true, e)),
+                                    }
+                                }
+                            }
+                        } else {
+                            if primary_button(ui, "Change Master Password").clicked() {
+                                if self.security_new_pw != self.security_confirm_pw {
+                                    self.security_feedback =
+                                        Some((true, "New passwords do not match".to_string()));
+                                } else {
+                                    let cur = SecretString::from(self.security_cur_pw.clone());
+                                    let next = SecretString::from(self.security_new_pw.clone());
+                                    match self.controller.change_master_password(cur, next) {
+                                        Ok(()) => {
+                                            self.security_cur_pw.clear();
+                                            self.security_new_pw.clear();
+                                            self.security_confirm_pw.clear();
+                                            self.security_feedback = Some((
+                                                false,
+                                                "Master Password updated".to_string(),
+                                            ));
+                                        }
+                                        Err(e) => self.security_feedback = Some((true, e)),
+                                    }
+                                }
+                            }
+                            if ui.button("Switch to Automatic Mode").clicked() {
+                                let cur = SecretString::from(self.security_cur_pw.clone());
+                                match self.controller.disable_secure_mode(cur) {
+                                    Ok(()) => {
+                                        self.security_cur_pw.clear();
+                                        self.security_new_pw.clear();
+                                        self.security_confirm_pw.clear();
+                                        self.security_feedback = Some((
+                                            false,
+                                            "Switched to Automatic Mode (master.key)".to_string(),
+                                        ));
+                                    }
+                                    Err(e) => self.security_feedback = Some((true, e)),
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    ui.small("Unlock HikView first to change Master Password settings.");
+                }
+
+                ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Backup SQLite DB").clicked() {
                         self.controller.backup_database_now();
@@ -1958,6 +2085,8 @@ impl eframe::App for HikViewApp {
             .show(ui, |ui| {
                 if self.show_about {
                     self.render_about_page(ui);
+                } else if self.controller.is_locked {
+                    self.render_lock_screen(ui, &ctx);
                 } else if self.nvr_form.is_some() {
                     self.render_nvr_page(ui, &ctx, &cameras);
                 } else if let Some(cam_id) = self.playback_camera_id {
@@ -2066,6 +2195,115 @@ impl HikViewApp {
                         ui.label("Rust · eframe/egui (glow) · libmpv · SQLite (WAL) · AES-256-GCM");
                         ui.end_row();
                     });
+            });
+    }
+
+    fn render_lock_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(32.0);
+        egui::Frame::NONE
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(24))
+            .show(ui, |ui| {
+                ui.set_max_width(480.0);
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.logo_tex {
+                        ui.image(egui::load::SizedTexture::new(
+                            tex.id(),
+                            egui::vec2(40.0, 40.0),
+                        ));
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("HikView Locked (Secure Mode)")
+                                .size(18.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Enter your Master Password to unlock stored NVR credentials.",
+                            )
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(14.0);
+                ui.label("Master Password:");
+                let pw_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.unlock_password_input)
+                        .password(true)
+                        .desired_width(300.0),
+                );
+                let enter_pressed =
+                    pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                if let Some(err) = &self.unlock_error {
+                    ui.add_space(4.0);
+                    ui.colored_label(STATUS_ERR, err);
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Unlock").clicked() || enter_pressed {
+                        let pw = SecretString::from(self.unlock_password_input.clone());
+                        match self.controller.unlock_with_master_password(pw) {
+                            Ok(()) => {
+                                self.unlock_password_input.clear();
+                                self.unlock_error = None;
+                                self.confirm_forgot_master = false;
+                            }
+                            Err(e) => {
+                                self.unlock_error = Some(e);
+                            }
+                        }
+                    }
+
+                    if ui.button("Forgot Master Password?").clicked() {
+                        self.confirm_forgot_master = !self.confirm_forgot_master;
+                    }
+                });
+
+                if self.confirm_forgot_master {
+                    ui.add_space(12.0);
+                    egui::Frame::NONE
+                        .fill(BG_CANVAS)
+                        .stroke(Stroke::new(1.0, STATUS_WARN))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                STATUS_WARN,
+                                "Forgot Master Password Recovery",
+                            );
+                            ui.label(
+                                "Because encryption is zero-knowledge (Argon2id + AES-256-GCM), a lost Master Password cannot be recovered.",
+                            );
+                            ui.label(
+                                "Confirming reset will clear saved NVR passwords and switch to Automatic Mode, while preserving all NVRs, Camera Registry, and Saved Views.",
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if primary_button(
+                                    ui,
+                                    "Reset Passwords & Unlock (Preserves Views)",
+                                )
+                                .clicked()
+                                {
+                                    self.controller.explicit_reset_credentials(ctx);
+                                    self.unlock_password_input.clear();
+                                    self.unlock_error = None;
+                                    self.confirm_forgot_master = false;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.confirm_forgot_master = false;
+                                }
+                            });
+                        });
+                }
             });
     }
 }

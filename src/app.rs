@@ -24,10 +24,14 @@ use crate::providers::isapi::{
     IsapiClient, IsapiEndpoint, IsapiScheme, RecordingSearchRequest, RecordingSegment,
 };
 use crate::providers::manual::ManualChannelSpec;
-use crate::security::crypto::DataEncryptionKey;
-use crate::security::key_manager::{
-    KeyManagerError, load_or_create_automatic_key, reset_automatic_key_explicit,
+use crate::security::crypto::{
+    DataEncryptionKey, unwrap_dek_with_password, wrap_dek_with_password,
 };
+use crate::security::key_manager::{
+    KeyManagerError, load_or_create_automatic_key, remove_key_file_if_exists,
+    reset_automatic_key_explicit, save_automatic_key_from_dek,
+};
+use crate::storage::repositories::CryptoMode;
 use crate::storage::{DbWorker, backup_database, open_and_migrate, repositories};
 use crate::views::{ViewDraft, ViewManager};
 
@@ -85,6 +89,8 @@ pub struct AppController {
     manager: Option<Arc<DeviceManager>>,
     view_manager: Arc<ViewManager>,
     key_path: PathBuf,
+    pub crypto_mode: CryptoMode,
+    pub is_locked: bool,
     pub key_error: Option<String>,
     pub tree: Vec<DeviceTreeGroup>,
     pub devices_by_id: Arc<HashMap<Uuid, Device>>,
@@ -111,6 +117,8 @@ impl AppController {
         let conn = open_and_migrate(&db_path).map_err(|e| format!("Database init failed: {e}"))?;
         let has_creds = repositories::has_any_encrypted_credentials(&conn)
             .map_err(|e| format!("Database check failed: {e}"))?;
+        let crypto_meta = repositories::get_crypto_metadata(&conn)
+            .map_err(|e| format!("Crypto metadata check failed: {e}"))?;
 
         let db = Arc::new(DbWorker::start(conn));
         let view_manager = Arc::new(ViewManager::new(db.clone()));
@@ -118,41 +126,59 @@ impl AppController {
 
         let (event_tx, event_rx) = mpsc::channel();
 
-        let (dek_opt, manager, key_error, status_line) = match load_or_create_automatic_key(
-            &key_path, has_creds,
-        ) {
-            Ok(dek) => {
-                let dek_clone = dek.clone();
-                let _ = db.execute_blocking(move |c| {
-                    repositories::upsert_crypto_metadata_automatic(c, &dek_clone)
-                });
-                let mgr = Arc::new(DeviceManager::new(db.clone(), dek.clone()));
-                (
-                    Some(dek),
-                    Some(mgr),
+        let (crypto_mode, is_locked, dek_opt, manager, key_error, status_line) = if crypto_meta
+            .as_ref()
+            .is_some_and(|m| m.mode == CryptoMode::Secure)
+        {
+            (
+                CryptoMode::Secure,
+                true,
+                None,
+                None,
+                None,
+                "Locked (Secure Mode — enter Master Password)".to_string(),
+            )
+        } else {
+            match load_or_create_automatic_key(&key_path, has_creds) {
+                Ok(dek) => {
+                    let dek_clone = dek.clone();
+                    let _ = db.execute_blocking(move |c| {
+                        repositories::upsert_crypto_metadata_automatic(c, &dek_clone)
+                    });
+                    let mgr = Arc::new(DeviceManager::new(db.clone(), dek.clone()));
+                    (
+                        CryptoMode::Automatic,
+                        false,
+                        Some(dek),
+                        Some(mgr),
+                        None,
+                        format!("Ready (DB: {})", db_path.display()),
+                    )
+                }
+                Err(KeyManagerError::KeyMissing(p)) => (
+                    CryptoMode::Automatic,
+                    false,
                     None,
-                    format!("Ready (DB: {})", db_path.display()),
-                )
+                    None,
+                    Some(format!(
+                        "master.key is missing at {}. Existing encrypted NVR passwords cannot be unlocked.",
+                        p.display()
+                    )),
+                    "Key recovery required (offline metadata readable)".to_string(),
+                ),
+                Err(KeyManagerError::KeyCorrupt(p, reason)) => (
+                    CryptoMode::Automatic,
+                    false,
+                    None,
+                    None,
+                    Some(format!(
+                        "master.key is corrupt at {} ({reason}). Existing encrypted NVR passwords cannot be unlocked.",
+                        p.display()
+                    )),
+                    "Key recovery required (offline metadata readable)".to_string(),
+                ),
+                Err(err) => return Err(format!("Key manager error: {err}")),
             }
-            Err(KeyManagerError::KeyMissing(p)) => (
-                None,
-                None,
-                Some(format!(
-                    "master.key is missing at {}. Existing encrypted NVR passwords cannot be unlocked.",
-                    p.display()
-                )),
-                "Key recovery required (offline metadata readable)".to_string(),
-            ),
-            Err(KeyManagerError::KeyCorrupt(p, reason)) => (
-                None,
-                None,
-                Some(format!(
-                    "master.key is corrupt at {} ({reason}). Existing encrypted NVR passwords cannot be unlocked.",
-                    p.display()
-                )),
-                "Key recovery required (offline metadata readable)".to_string(),
-            ),
-            Err(err) => return Err(format!("Key manager error: {err}")),
         };
 
         let mut controller = Self {
@@ -162,6 +188,8 @@ impl AppController {
             manager,
             view_manager,
             key_path,
+            crypto_mode,
+            is_locked,
             key_error,
             tree: Vec::new(),
             devices_by_id: Arc::new(HashMap::new()),
@@ -940,15 +968,175 @@ impl AppController {
                 }
                 self.dek = Some(dek.clone());
                 self.manager = Some(Arc::new(DeviceManager::new(self.db.clone(), dek)));
+                self.crypto_mode = CryptoMode::Automatic;
+                self.is_locked = false;
                 self.key_error = None;
+                self.live_dirty = true;
                 self.status_line =
-                    "Generated new master.key; please re-enter NVR passwords.".to_string();
+                    "Reset credentials to Automatic Mode; please re-enter NVR passwords."
+                        .to_string();
                 self.refresh_tree(ctx);
             }
             Err(e) => {
                 self.last_error = Some(format!("Failed to reset master.key: {e}"));
             }
         }
+    }
+
+    pub fn unlock_with_master_password(&mut self, password: SecretString) -> Result<(), String> {
+        let meta = self
+            .db
+            .execute_blocking(|conn| repositories::get_crypto_metadata(conn))
+            .map_err(|e| format!("Database error: {e}"))?
+            .ok_or_else(|| "Missing crypto metadata".to_string())?;
+
+        let (Some(wrapped), Some(nonce), Some(salt), Some(params_json)) = (
+            meta.wrapped_dek,
+            meta.wrapping_nonce,
+            meta.kdf_salt,
+            meta.kdf_params,
+        ) else {
+            return Err("Incomplete Secure Mode metadata in database".to_string());
+        };
+
+        let dek = unwrap_dek_with_password(
+            &meta.active_key_id,
+            &wrapped,
+            &nonce,
+            &salt,
+            &params_json,
+            &password,
+        )
+        .map_err(|_| "Incorrect Master Password".to_string())?;
+
+        self.dek = Some(dek.clone());
+        self.manager = Some(Arc::new(DeviceManager::new(self.db.clone(), dek)));
+        self.is_locked = false;
+        self.live_dirty = true;
+        self.last_error = None;
+        self.status_line = "Unlocked (Secure Mode)".to_string();
+        tracing::info!("HikView unlocked via Master Password");
+        Ok(())
+    }
+
+    pub fn enable_secure_mode(&mut self, new_password: SecretString) -> Result<(), String> {
+        use secrecy::ExposeSecret;
+        if new_password.expose_secret().len() < 4 {
+            return Err("Master Password must be at least 4 characters".to_string());
+        }
+        let dek = self
+            .dek
+            .clone()
+            .ok_or_else(|| "Unlock or recover credentials first".to_string())?;
+
+        let wrapped = wrap_dek_with_password(&dek, &new_password)
+            .map_err(|e| format!("Failed to wrap key: {e}"))?;
+        let key_id = dek.key_id().to_string();
+
+        self.db
+            .execute_blocking(move |conn| {
+                repositories::upsert_crypto_metadata_secure(conn, &key_id, &wrapped)
+            })
+            .map_err(|e| format!("Failed to save Secure Mode metadata: {e}"))?;
+
+        remove_key_file_if_exists(&self.key_path)
+            .map_err(|e| format!("Failed to remove master.key: {e}"))?;
+
+        self.crypto_mode = CryptoMode::Secure;
+        self.status_line = "Secure Mode enabled (Master Password active)".to_string();
+        self.last_error = None;
+        tracing::info!("switched to Secure Mode (Master Password + Argon2id)");
+        Ok(())
+    }
+
+    pub fn change_master_password(
+        &mut self,
+        current_password: SecretString,
+        new_password: SecretString,
+    ) -> Result<(), String> {
+        use secrecy::ExposeSecret;
+        if new_password.expose_secret().len() < 4 {
+            return Err("New Master Password must be at least 4 characters".to_string());
+        }
+        let meta = self
+            .db
+            .execute_blocking(|conn| repositories::get_crypto_metadata(conn))
+            .map_err(|e| format!("Database error: {e}"))?
+            .ok_or_else(|| "Missing crypto metadata".to_string())?;
+        let (Some(wrapped), Some(nonce), Some(salt), Some(params_json)) = (
+            meta.wrapped_dek,
+            meta.wrapping_nonce,
+            meta.kdf_salt,
+            meta.kdf_params,
+        ) else {
+            return Err("Not in Secure Mode".to_string());
+        };
+
+        let dek = unwrap_dek_with_password(
+            &meta.active_key_id,
+            &wrapped,
+            &nonce,
+            &salt,
+            &params_json,
+            &current_password,
+        )
+        .map_err(|_| "Current Master Password is incorrect".to_string())?;
+
+        let rewrapped = wrap_dek_with_password(&dek, &new_password)
+            .map_err(|e| format!("Failed to re-wrap key: {e}"))?;
+        let key_id = dek.key_id().to_string();
+
+        self.db
+            .execute_blocking(move |conn| {
+                repositories::upsert_crypto_metadata_secure(conn, &key_id, &rewrapped)
+            })
+            .map_err(|e| format!("Failed to update Master Password: {e}"))?;
+
+        self.status_line = "Master Password updated".to_string();
+        self.last_error = None;
+        tracing::info!("Master Password changed");
+        Ok(())
+    }
+
+    pub fn disable_secure_mode(&mut self, current_password: SecretString) -> Result<(), String> {
+        let meta = self
+            .db
+            .execute_blocking(|conn| repositories::get_crypto_metadata(conn))
+            .map_err(|e| format!("Database error: {e}"))?
+            .ok_or_else(|| "Missing crypto metadata".to_string())?;
+        let (Some(wrapped), Some(nonce), Some(salt), Some(params_json)) = (
+            meta.wrapped_dek,
+            meta.wrapping_nonce,
+            meta.kdf_salt,
+            meta.kdf_params,
+        ) else {
+            return Err("Not in Secure Mode".to_string());
+        };
+
+        let dek = unwrap_dek_with_password(
+            &meta.active_key_id,
+            &wrapped,
+            &nonce,
+            &salt,
+            &params_json,
+            &current_password,
+        )
+        .map_err(|_| "Current Master Password is incorrect".to_string())?;
+
+        save_automatic_key_from_dek(&self.key_path, &dek)
+            .map_err(|e| format!("Failed to write master.key: {e}"))?;
+        let dek_clone = dek.clone();
+        self.db
+            .execute_blocking(move |conn| {
+                repositories::upsert_crypto_metadata_automatic(conn, &dek_clone)
+            })
+            .map_err(|e| format!("Database update failed: {e}"))?;
+
+        self.crypto_mode = CryptoMode::Automatic;
+        self.status_line = "Switched to Automatic Mode (master.key)".to_string();
+        self.last_error = None;
+        tracing::info!("switched from Secure Mode to Automatic Mode");
+        Ok(())
     }
 }
 

@@ -14,7 +14,8 @@ use crate::core::{
 use crate::providers::isapi::{DeviceInfo, DiscoveredCamera};
 use crate::providers::manual::ManualChannelSpec;
 use crate::security::crypto::{
-    DataEncryptionKey, EncryptedCredential, decrypt_device_password, encrypt_device_password,
+    DataEncryptionKey, EncryptedCredential, WrappedDek, decrypt_device_password,
+    encrypt_device_password,
 };
 use crate::storage::StorageError;
 
@@ -31,20 +32,118 @@ pub fn has_any_encrypted_credentials(conn: &Connection) -> Result<bool, StorageE
     Ok(exists)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CryptoMode {
+    Automatic,
+    Secure,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredCryptoMetadata {
+    pub mode: CryptoMode,
+    pub active_key_id: String,
+    pub wrapped_dek: Option<Vec<u8>>,
+    pub wrapping_nonce: Option<Vec<u8>>,
+    pub kdf_salt: Option<Vec<u8>>,
+    pub kdf_params: Option<String>,
+}
+
+pub fn get_crypto_metadata(
+    conn: &Connection,
+) -> Result<Option<StoredCryptoMetadata>, StorageError> {
+    let row = conn
+        .query_row(
+            "SELECT mode, active_key_id, wrapped_dek, wrapping_nonce, kdf_salt, kdf_params
+             FROM crypto_metadata WHERE id = 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((mode_raw, active_key_id, wrapped_dek, wrapping_nonce, kdf_salt, kdf_params)) = row
+    else {
+        return Ok(None);
+    };
+
+    let mode = if mode_raw.eq_ignore_ascii_case("secure") {
+        CryptoMode::Secure
+    } else {
+        CryptoMode::Automatic
+    };
+
+    Ok(Some(StoredCryptoMetadata {
+        mode,
+        active_key_id,
+        wrapped_dek,
+        wrapping_nonce,
+        kdf_salt,
+        kdf_params,
+    }))
+}
+
 pub fn upsert_crypto_metadata_automatic(
     conn: &Connection,
     dek: &DataEncryptionKey,
 ) -> Result<(), StorageError> {
     let now = now_rfc3339();
     conn.execute(
-        "INSERT INTO crypto_metadata (id, format_version, mode, active_key_id, updated_at)
-         VALUES (1, 1, 'automatic', ?1, ?2)
+        "INSERT INTO crypto_metadata (
+            id, format_version, mode, active_key_id,
+            wrapped_dek, wrapping_nonce, kdf_salt, kdf_params, updated_at
+         )
+         VALUES (1, 1, 'automatic', ?1, NULL, NULL, NULL, NULL, ?2)
          ON CONFLICT(id) DO UPDATE SET
            format_version = excluded.format_version,
            mode = excluded.mode,
            active_key_id = excluded.active_key_id,
+           wrapped_dek = NULL,
+           wrapping_nonce = NULL,
+           kdf_salt = NULL,
+           kdf_params = NULL,
            updated_at = excluded.updated_at",
         params![dek.key_id(), now],
+    )?;
+    Ok(())
+}
+
+pub fn upsert_crypto_metadata_secure(
+    conn: &Connection,
+    key_id: &str,
+    wrapped: &WrappedDek,
+) -> Result<(), StorageError> {
+    let now = now_rfc3339();
+    conn.execute(
+        "INSERT INTO crypto_metadata (
+            id, format_version, mode, active_key_id,
+            wrapped_dek, wrapping_nonce, kdf_salt, kdf_params, updated_at
+         )
+         VALUES (1, 1, 'secure', ?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET
+           format_version = excluded.format_version,
+           mode = excluded.mode,
+           active_key_id = excluded.active_key_id,
+           wrapped_dek = excluded.wrapped_dek,
+           wrapping_nonce = excluded.wrapping_nonce,
+           kdf_salt = excluded.kdf_salt,
+           kdf_params = excluded.kdf_params,
+           updated_at = excluded.updated_at",
+        params![
+            key_id,
+            wrapped.wrapped_dek,
+            wrapped.wrapping_nonce,
+            wrapped.kdf_salt,
+            wrapped.kdf_params_json,
+            now,
+        ],
     )?;
     Ok(())
 }

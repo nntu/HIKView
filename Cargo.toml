@@ -9,6 +9,7 @@ description = "Lightweight Multi-NVR Live & Playback Viewer for Hikvision device
 
 [dependencies]
 aes-gcm = "0.10"
+argon2 = "0.5"
 chrono = { version = "0.4", features = ["serde"] }
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 libc = "0.2"

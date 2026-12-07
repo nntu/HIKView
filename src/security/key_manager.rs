@@ -55,6 +55,16 @@ pub fn load_or_create_automatic_key(
 
 /// Replaces `master.key` ONLY after explicit user confirmation of credential reset.
 pub fn reset_automatic_key_explicit(key_path: &Path) -> Result<DataEncryptionKey, KeyManagerError> {
+    let dek = DataEncryptionKey::generate();
+    save_automatic_key_from_dek(key_path, &dek)?;
+    Ok(dek)
+}
+
+/// Persists an existing `DataEncryptionKey` to `master.key` (used when switching Secure -> Automatic).
+pub fn save_automatic_key_from_dek(
+    key_path: &Path,
+    dek: &DataEncryptionKey,
+) -> Result<(), KeyManagerError> {
     if let Some(parent) = key_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -65,9 +75,16 @@ pub fn reset_automatic_key_explicit(key_path: &Path) -> Result<DataEncryptionKey
         fs::remove_file(key_path)
             .map_err(|e| KeyManagerError::Io(key_path.to_path_buf(), e.to_string()))?;
     }
-    let dek = DataEncryptionKey::generate();
-    write_key_file_exclusive(key_path, &dek)?;
-    Ok(dek)
+    write_key_file_exclusive(key_path, dek)
+}
+
+/// Deletes `master.key` when switching from Automatic Mode to Secure Mode (Master Password).
+pub fn remove_key_file_if_exists(key_path: &Path) -> Result<(), KeyManagerError> {
+    if key_path.exists() {
+        fs::remove_file(key_path)
+            .map_err(|e| KeyManagerError::Io(key_path.to_path_buf(), e.to_string()))?;
+    }
+    Ok(())
 }
 
 pub fn load_key_file(key_path: &Path) -> Result<DataEncryptionKey, KeyManagerError> {
