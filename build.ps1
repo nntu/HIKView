@@ -93,6 +93,52 @@ function Invoke-Cargo {
     }
 }
 
+function Expand-MpvArchiveIfNeeded {
+    param([string]$LibsDir)
+
+    if (-not (Test-Path -LiteralPath $LibsDir -PathType Container)) {
+        return
+    }
+
+    $dllNames = @("libmpv-2.dll", "mpv-2.dll")
+    foreach ($name in $dllNames) {
+        if (Test-Path -LiteralPath (Join-Path $LibsDir $name) -PathType Leaf) {
+            return
+        }
+    }
+
+    $sevenZipArchive = Get-ChildItem -LiteralPath $LibsDir -Filter "*.7z" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $sevenZipArchive) {
+        Write-Step "Extracting $($sevenZipArchive.Name) into $LibsDir"
+        $sevenZipExe = Get-Command "7z" -ErrorAction SilentlyContinue
+        if ($null -eq $sevenZipExe) {
+            $std7z = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
+            if (Test-Path -LiteralPath $std7z -PathType Leaf) {
+                $sevenZipExe = $std7z
+            }
+        }
+        if ($null -ne $sevenZipExe) {
+            & $sevenZipExe x "-o$LibsDir" -y $sevenZipArchive.FullName | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "7z failed extracting $($sevenZipArchive.FullName)"
+            }
+        }
+        else {
+            & tar -xf $sevenZipArchive.FullName -C $LibsDir
+            if ($LASTEXITCODE -ne 0) {
+                throw "tar failed extracting $($sevenZipArchive.FullName). Install 7-Zip or use Windows 11 tar."
+            }
+        }
+        return
+    }
+
+    $zipArchive = Get-ChildItem -LiteralPath $LibsDir -Filter "*.zip" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $zipArchive) {
+        Write-Step "Extracting $($zipArchive.Name) into $LibsDir"
+        Expand-Archive -LiteralPath $zipArchive.FullName -DestinationPath $LibsDir -Force
+    }
+}
+
 function Find-MpvDll {
     param(
         [string]$RepoRoot,
@@ -114,11 +160,14 @@ function Find-MpvDll {
         throw "Neither libmpv-2.dll nor mpv-2.dll was found in -MpvDir: $ExplicitDir"
     }
 
+    $libsDir = Join-Path $RepoRoot "libs"
+    Expand-MpvArchiveIfNeeded -LibsDir $libsDir
+
     $searchDirs = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($env:MPV_LIB_DIR)) {
         $searchDirs.Add($env:MPV_LIB_DIR)
     }
-    $searchDirs.Add((Join-Path $RepoRoot "libs"))
+    $searchDirs.Add($libsDir)
     $searchDirs.Add((Join-Path $RepoRoot "assets"))
     $searchDirs.Add((Join-Path $RepoRoot "vendor"))
     $searchDirs.Add((Join-Path $RepoRoot "third_party\mpv"))
