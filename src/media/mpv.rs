@@ -5,6 +5,7 @@
 //! pointer lifetime, and thread affinity.
 
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,9 +156,9 @@ pub struct MpvLibrary {
 }
 
 impl MpvLibrary {
-    /// Attempts to load `libmpv` from standard platform library names/paths.
+    /// Attempts to load `libmpv` from `<exe_dir>/libs/`, `./libs/`, or standard platform paths.
     pub fn load() -> Result<Arc<Self>, MpvError> {
-        let candidates: &[&str] = if cfg!(target_os = "macos") {
+        let base_names: &[&str] = if cfg!(target_os = "macos") {
             &[
                 "libmpv.2.dylib",
                 "libmpv.dylib",
@@ -172,17 +173,36 @@ impl MpvLibrary {
             &["libmpv.so.2", "libmpv.so"]
         };
 
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            for &name in base_names {
+                if !name.contains('/') && !name.contains('\\') {
+                    candidates.push(exe_dir.join("libs").join(name));
+                }
+            }
+        }
+        for &name in base_names {
+            if !name.contains('/') && !name.contains('\\') {
+                candidates.push(PathBuf::from("libs").join(name));
+            }
+        }
+        for &name in base_names {
+            candidates.push(PathBuf::from(name));
+        }
+
         let mut last_err = String::from("no candidates tried");
         let mut loaded = None;
-        for &name in candidates {
+        for candidate in &candidates {
             // SAFETY: Loading a system `libmpv` shared library; we only resolve documented C ABI symbols.
-            match unsafe { Library::new(name) } {
+            match unsafe { Library::new(candidate) } {
                 Ok(lib) => {
                     loaded = Some(lib);
                     break;
                 }
                 Err(e) => {
-                    last_err = format!("{name}: {e}");
+                    last_err = format!("{}: {e}", candidate.display());
                 }
             }
         }

@@ -300,12 +300,16 @@ try {
     $mpvDll = Find-MpvDll -RepoRoot $repoRoot -ExplicitDir $MpvDir
     if ($null -ne $mpvDll) {
         $dllName = Split-Path $mpvDll -Leaf
-        Write-Step "Staging $dllName into build output"
+        Write-Step "Staging $dllName into libs\ under build output"
         if (Test-Path -LiteralPath $outDir -PathType Container) {
-            Copy-Item -LiteralPath $mpvDll -Destination (Join-Path $outDir $dllName) -Force
+            $outLibs = Join-Path $outDir "libs"
+            New-Item -ItemType Directory -Path $outLibs -Force | Out-Null
+            Copy-Item -LiteralPath $mpvDll -Destination (Join-Path $outLibs $dllName) -Force
         }
         if (Test-Path -LiteralPath $examplesOutDir -PathType Container) {
-            Copy-Item -LiteralPath $mpvDll -Destination (Join-Path $examplesOutDir $dllName) -Force
+            $exLibs = Join-Path $examplesOutDir "libs"
+            New-Item -ItemType Directory -Path $exLibs -Force | Out-Null
+            Copy-Item -LiteralPath $mpvDll -Destination (Join-Path $exLibs $dllName) -Force
         }
     }
     else {
@@ -343,7 +347,13 @@ try {
 
         if ($null -ne $mpvDll) {
             $dllName = Split-Path $mpvDll -Leaf
-            Copy-Item -LiteralPath $mpvDll -Destination (Join-Path $stageDir $dllName) -Force
+            $stageLibs = Join-Path $stageDir "libs"
+            New-Item -ItemType Directory -Path $stageLibs -Force | Out-Null
+            Copy-Item -LiteralPath $mpvDll -Destination (Join-Path $stageLibs $dllName) -Force
+            $rootDll = Join-Path $stageDir $dllName
+            if (Test-Path -LiteralPath $rootDll -PathType Leaf) {
+                Remove-Item -LiteralPath $rootDll -Force
+            }
         }
 
         $readmePath = Join-Path $repoRoot "README.md"
