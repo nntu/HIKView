@@ -1,6 +1,7 @@
 pub mod app;
 pub mod core;
 pub mod devices;
+pub mod diagnostics;
 pub mod live;
 pub mod media;
 pub mod playback;

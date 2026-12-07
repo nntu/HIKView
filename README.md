@@ -34,8 +34,8 @@ Lightweight Multi-NVR Live & Playback Desktop Viewer for Hikvision devices over 
   ```
   Ensure `libmpv` headers and dynamic library are discoverable by `pkg-config` / linker (e.g., `/opt/homebrew/lib` on Apple Silicon or `/usr/local/lib` on Intel).
 - **Windows (x64):**
-  - Download prebuilt `libmpv` dev package (matching MSVC/x64 ABI) from official `mpv-player` / `shinchiro` builds and set `MPV_LIB_DIR` / `LIB` / `PATH` as documented in `scripts/` once G0 is verified.
-  - Ensure `libmpv-2.dll` (or `mpv-2.dll`) is placed next to the executable or on `PATH` at runtime.
+  - Place `libmpv-2.dll` (or `mpv-2.dll`) in `libs/` (matching MSVC/x64 ABI) or pass `-MpvDir <path>` / `$env:MPV_LIB_DIR`.
+  - Run `.\build.ps1 -Check` to format-check, lint, test, and build, or `.\build.ps1 -Release -Package` to stage `dist\windows-x64\`.
 
 ---
 
