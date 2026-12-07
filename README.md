@@ -88,3 +88,11 @@ See [AGENTS.md](./AGENTS.md) for the full target layout and rules, and:
 - Credentials are encrypted with **AES-256-GCM** using an application-managed 256-bit DEK (`master.key` with `0600` / user ACL in Automatic Mode; Argon2id-wrapped DEK in P1 Secure Mode).
 - Runtime databases (`hikview.db`), `master.key`, backups, and logs must never be committed to git or included in release archives.
 - Audit LGPL/GPL obligations of distributed `libmpv` / FFmpeg binaries before `G4 Release` (see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)).
+
+---
+
+## Author
+
+- **Nguyễn Ngọc Tú**
+- Email: <ngoctuct@gmail.com>
+- GitHub: <https://github.com/nntu/>

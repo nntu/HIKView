@@ -2,6 +2,8 @@
 name = "hikview"
 version = "0.1.0"
 edition = "2024"
+authors = ["Nguyễn Ngọc Tú <ngoctuct@gmail.com>"]
+repository = "https://github.com/nntu/HIKView"
 license = "MIT OR Apache-2.0"
 description = "Lightweight Multi-NVR Live & Playback Viewer for Hikvision devices"
 
