@@ -2,6 +2,9 @@
 
 pub mod theme;
 
+const APP_VERSION: &str = env!("HIKVIEW_FULL_VERSION");
+const BUILD_NUMBER: &str = env!("HIKVIEW_BUILD_NUMBER");
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -107,6 +110,7 @@ pub struct HikViewApp {
     pending_unsaved_switch: Option<Uuid>,
     pending_shrink_confirm: Option<(GridLayout, usize)>,
     pending_delete_view: Option<(Uuid, String)>,
+    show_about: bool,
     theme_applied: bool,
 }
 
@@ -130,6 +134,7 @@ impl HikViewApp {
             pending_unsaved_switch: None,
             pending_shrink_confirm: None,
             pending_delete_view: None,
+            show_about: false,
             theme_applied: false,
         }
     }
@@ -218,7 +223,10 @@ impl HikViewApp {
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
-                    let (mode_label, mode_color) = if self.playback_camera_id.is_some() {
+                    status_pill(ui, &format!("v{APP_VERSION}"), STATUS_MUTED);
+                    let (mode_label, mode_color) = if self.show_about {
+                        ("ABOUT", ACCENT_BLUE)
+                    } else if self.playback_camera_id.is_some() {
                         ("PLAYBACK", STATUS_WARN)
                     } else if self.view_draft.is_some() {
                         ("VIEW EDITOR", ACCENT_BLUE)
@@ -247,6 +255,9 @@ impl HikViewApp {
                     status_pill(ui, transport, STATUS_MUTED);
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.selectable_label(self.show_about, "About").clicked() {
+                            self.show_about = !self.show_about;
+                        }
                         if ui.button("Settings").clicked() {
                             self.settings_form = Some((
                                 self.controller.settings.max_active_streams,
@@ -1693,7 +1704,9 @@ impl eframe::App for HikViewApp {
                     .inner_margin(Margin::same(10)),
             )
             .show(ui, |ui| {
-                if let Some(cam_id) = self.playback_camera_id {
+                if self.show_about {
+                    self.render_about_page(ui);
+                } else if let Some(cam_id) = self.playback_camera_id {
                     self.render_playback_panel(ui, &ctx, frame, cam_id, &devices, &cameras);
                 } else if self.view_draft.is_some() {
                     self.render_view_editor(ui, &ctx, &cameras);
@@ -1706,5 +1719,89 @@ impl eframe::App for HikViewApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.live.stop_all();
         self.playback.stop();
+    }
+}
+
+impl HikViewApp {
+    fn render_about_page(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("← Back").clicked() {
+                self.show_about = false;
+            }
+            ui.label(egui::RichText::new("About HikView").size(16.0).strong());
+        });
+        ui.add_space(12.0);
+
+        egui::Frame::NONE
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(24))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("HikView")
+                            .size(22.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    status_pill(ui, &format!("v{APP_VERSION}"), ACCENT_BLUE);
+                    status_pill(ui, &format!("Build #{BUILD_NUMBER}"), STATUS_OK);
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Lightweight Multi-NVR Live & Playback Desktop Viewer for Hikvision devices",
+                    )
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(12.0);
+
+                ui.label(
+                    egui::RichText::new("AUTHOR & PROJECT")
+                        .size(11.5)
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+
+                egui::Grid::new("about_author_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Tác giả / Author:").color(TEXT_MUTED));
+                        ui.label(egui::RichText::new("Nguyễn Ngọc Tú").strong());
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Email:").color(TEXT_MUTED));
+                        ui.hyperlink_to("ngoctuct@gmail.com", "mailto:ngoctuct@gmail.com");
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("GitHub Profile:").color(TEXT_MUTED));
+                        ui.hyperlink_to("https://github.com/nntu/", "https://github.com/nntu/");
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Repository:").color(TEXT_MUTED));
+                        ui.hyperlink_to(
+                            "https://github.com/nntu/HIKView",
+                            "https://github.com/nntu/HIKView",
+                        );
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Build Version:").color(TEXT_MUTED));
+                        ui.label(format!("{APP_VERSION} (build #{BUILD_NUMBER})"));
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("License:").color(TEXT_MUTED));
+                        ui.label("MIT OR Apache-2.0 (libmpv loaded dynamically)");
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Tech Stack:").color(TEXT_MUTED));
+                        ui.label("Rust · eframe/egui (glow) · libmpv · SQLite (WAL) · AES-256-GCM");
+                        ui.end_row();
+                    });
+            });
     }
 }

@@ -268,6 +268,18 @@ try {
         Invoke-Cargo @("clean")
     }
 
+    $buildNumPath = Join-Path $repoRoot "build_number.txt"
+    $currentBuild = 0
+    if (Test-Path -LiteralPath $buildNumPath -PathType Leaf) {
+        $rawNum = (Get-Content -LiteralPath $buildNumPath -Raw).Trim()
+        if ($rawNum -match '^\d+$') {
+            $currentBuild = [int]$rawNum
+        }
+    }
+    $nextBuild = $currentBuild + 1
+    Set-Content -LiteralPath $buildNumPath -Value "$nextBuild" -NoNewline -Encoding ascii
+    Write-Step "Build version: 0.1.0+build.$nextBuild"
+
     if ($Check) {
         Write-Step "Checking formatting (cargo fmt)"
         Invoke-Cargo @("fmt", "--all", "--", "--check")
