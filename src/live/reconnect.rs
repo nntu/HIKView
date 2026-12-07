@@ -9,17 +9,9 @@ pub const DEFAULT_STALE_THRESHOLD_MS: u64 = 10_000;
 pub enum StreamLifecycleState {
     Idle,
     Connecting,
-    Playing {
-        last_frame_ms: u64,
-        hwdec: String,
-    },
-    Stale {
-        last_frame_ms: u64,
-    },
-    Reconnecting {
-        attempt: u32,
-        next_retry_at_ms: u64,
-    },
+    Playing { last_frame_ms: u64, hwdec: String },
+    Stale { last_frame_ms: u64 },
+    Reconnecting { attempt: u32, next_retry_at_ms: u64 },
     AuthError(String),
     Offline(String),
     BudgetExceeded,
@@ -161,18 +153,30 @@ mod tests {
 
         let mut tracker = StreamHealthTracker::new();
         let gen1 = tracker.begin_connect();
-        assert!(tracker.on_error(gen1, false, "timeout".into(), 1000, 0.0).is_some());
+        assert!(
+            tracker
+                .on_error(gen1, false, "timeout".into(), 1000, 0.0)
+                .is_some()
+        );
         assert_eq!(tracker.attempt, 1);
 
         // Stale generation error must be ignored
-        assert!(tracker.on_error(gen1 - 1, false, "old".into(), 1500, 0.0).is_none());
+        assert!(
+            tracker
+                .on_error(gen1 - 1, false, "old".into(), 1500, 0.0)
+                .is_none()
+        );
 
         // Presenting a frame resets attempt counter
         assert!(tracker.on_frame_presented(gen1, 2500, "d3d11va"));
         assert_eq!(tracker.attempt, 0);
 
         // Auth error stops retries
-        assert!(tracker.on_error(gen1, true, "401".into(), 3000, 0.0).is_none());
+        assert!(
+            tracker
+                .on_error(gen1, true, "401".into(), 3000, 0.0)
+                .is_none()
+        );
         assert!(matches!(tracker.state, StreamLifecycleState::AuthError(_)));
     }
 
@@ -182,7 +186,10 @@ mod tests {
         let g = tracker.begin_connect();
         tracker.on_frame_presented(g, 5_000, "auto");
         tracker.check_stale(14_999);
-        assert!(matches!(tracker.state, StreamLifecycleState::Playing { .. }));
+        assert!(matches!(
+            tracker.state,
+            StreamLifecycleState::Playing { .. }
+        ));
 
         tracker.check_stale(15_000);
         assert_eq!(

@@ -310,7 +310,10 @@ pub fn clear_all_device_credentials(conn: &mut Connection) -> Result<(), Storage
     Ok(())
 }
 
-pub fn delete_view_transactional(conn: &mut Connection, view_id: Uuid) -> Result<bool, StorageError> {
+pub fn delete_view_transactional(
+    conn: &mut Connection,
+    view_id: Uuid,
+) -> Result<bool, StorageError> {
     let tx = conn.transaction()?;
     let affected = tx.execute("DELETE FROM views WHERE id = ?1", [view_id.to_string()])?;
     tx.commit()?;
@@ -549,13 +552,6 @@ pub fn save_view_transactional(conn: &mut Connection, view: &View) -> Result<(),
 
     tx.commit()?;
     Ok(())
-}
-
-pub fn delete_view_transactional(conn: &mut Connection, view_id: Uuid) -> Result<bool, StorageError> {
-    let tx = conn.transaction()?;
-    let affected = tx.execute("DELETE FROM views WHERE id = ?1", [view_id.to_string()])?;
-    tx.commit()?;
-    Ok(affected > 0)
 }
 
 pub fn list_views(conn: &Connection) -> Result<Vec<View>, StorageError> {

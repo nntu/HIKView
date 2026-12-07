@@ -440,6 +440,25 @@ impl MpvRenderContext {
         })
     }
 
+    /// Safe wrapper creating an OpenGL render context on the active GL thread for an `eframe::Frame`.
+    pub fn new_opengl_for_frame(
+        core: &MpvCore,
+        frame: &eframe::Frame,
+        egui_ctx: egui::Context,
+    ) -> Result<Self, MpvError> {
+        let gl_ctx = frame.gl().cloned().ok_or(MpvError::CreateFailed)?;
+        let gl_ptr: *const eframe::glow::Context = Arc::as_ptr(&gl_ctx);
+        // SAFETY: Called on the active UI/GL thread with a live `glow::Context`.
+        unsafe {
+            Self::new_opengl(
+                core,
+                gl_proc_address_resolver,
+                gl_ptr.cast_mut().cast(),
+                egui_ctx,
+            )
+        }
+    }
+
     pub fn take_needs_render(&self) -> bool {
         // SAFETY: `wakeup_ptr` is alive for the entire lifetime of `Self`.
         let state = unsafe { &*self.wakeup_ptr };
@@ -509,3 +528,21 @@ impl Drop for MpvRenderContext {
 // Unused helper kept available for future property polling if needed.
 #[allow(dead_code)]
 fn _unused_c_double(_: c_double) {}
+
+unsafe extern "C" fn gl_proc_address_resolver(
+    _ctx: *mut c_void,
+    name: *const c_char,
+) -> *mut c_void {
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `name` is a NUL-terminated OpenGL symbol name from libmpv.
+        unsafe { libc::dlsym(libc::RTLD_DEFAULT, name) }
+    }
+    #[cfg(not(unix))]
+    {
+        std::ptr::null_mut()
+    }
+}

@@ -10,16 +10,26 @@ use secrecy::SecretString;
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
-use crate::core::{DeviceReachability, DeviceUpsert, HttpScheme};
+use crate::core::{
+    AppSettings, Camera, Device, DeviceReachability, DeviceUpsert, HttpScheme, View,
+};
 use crate::devices::{DeviceManager, DeviceTreeGroup};
 use crate::providers::manual::ManualChannelSpec;
+use crate::security::crypto::DataEncryptionKey;
 use crate::security::key_manager::{
     KeyManagerError, load_or_create_automatic_key, reset_automatic_key_explicit,
 };
 use crate::storage::{DbWorker, open_and_migrate, repositories};
+use crate::views::{ViewDraft, ViewManager};
 
 pub enum AppEvent {
     TreeLoaded(Vec<DeviceTreeGroup>),
+    ViewsLoaded {
+        views: Vec<View>,
+        settings: AppSettings,
+        select_view_id: Option<Uuid>,
+    },
+    ViewSaveFailed(String),
     ConnectionTested {
         device_id: Option<Uuid>,
         reachability: DeviceReachability,
@@ -48,10 +58,16 @@ pub struct PendingDelete {
 pub struct AppController {
     runtime: Runtime,
     db: Arc<DbWorker>,
+    dek: Option<DataEncryptionKey>,
     manager: Option<Arc<DeviceManager>>,
+    view_manager: Arc<ViewManager>,
     key_path: PathBuf,
     pub key_error: Option<String>,
     pub tree: Vec<DeviceTreeGroup>,
+    pub views: Vec<View>,
+    pub settings: AppSettings,
+    pub active_view_id: Option<Uuid>,
+    pub live_dirty: bool,
     pub reachability: HashMap<Uuid, DeviceReachability>,
     pub status_line: String,
     pub last_error: Option<String>,
@@ -71,11 +87,12 @@ impl AppController {
             .map_err(|e| format!("Database check failed: {e}"))?;
 
         let db = Arc::new(DbWorker::start(conn));
+        let view_manager = Arc::new(ViewManager::new(db.clone()));
         let runtime = Runtime::new().map_err(|e| format!("Failed to start tokio runtime: {e}"))?;
 
         let (event_tx, event_rx) = mpsc::channel();
 
-        let (manager, key_error, status_line) = match load_or_create_automatic_key(
+        let (dek_opt, manager, key_error, status_line) = match load_or_create_automatic_key(
             &key_path, has_creds,
         ) {
             Ok(dek) => {
@@ -83,14 +100,16 @@ impl AppController {
                 let _ = db.execute_blocking(move |c| {
                     repositories::upsert_crypto_metadata_automatic(c, &dek_clone)
                 });
-                let mgr = Arc::new(DeviceManager::new(db.clone(), dek));
+                let mgr = Arc::new(DeviceManager::new(db.clone(), dek.clone()));
                 (
+                    Some(dek),
                     Some(mgr),
                     None,
                     format!("Ready (DB: {})", db_path.display()),
                 )
             }
             Err(KeyManagerError::KeyMissing(p)) => (
+                None,
                 None,
                 Some(format!(
                     "master.key is missing at {}. Existing encrypted NVR passwords cannot be unlocked.",
@@ -99,6 +118,7 @@ impl AppController {
                 "Key recovery required (offline metadata readable)".to_string(),
             ),
             Err(KeyManagerError::KeyCorrupt(p, reason)) => (
+                None,
                 None,
                 Some(format!(
                     "master.key is corrupt at {} ({reason}). Existing encrypted NVR passwords cannot be unlocked.",
@@ -112,10 +132,16 @@ impl AppController {
         let mut controller = Self {
             runtime,
             db,
+            dek: dek_opt,
             manager,
+            view_manager,
             key_path,
             key_error,
             tree: Vec::new(),
+            views: Vec::new(),
+            settings: AppSettings::default(),
+            active_view_id: None,
+            live_dirty: false,
             reachability: HashMap::new(),
             status_line,
             last_error: None,
@@ -124,18 +150,20 @@ impl AppController {
             event_rx,
         };
 
-        controller.load_initial_offline_tree();
+        controller.load_initial_offline_state();
         Ok(controller)
     }
 
-    fn load_initial_offline_tree(&mut self) {
+    fn load_initial_offline_state(&mut self) {
         let res = self.db.execute_blocking(|conn| {
             let devs = repositories::list_devices(conn)?;
             let cams = repositories::list_all_cameras(conn)?;
-            Ok((devs, cams))
+            let views = repositories::list_views(conn)?;
+            let settings = repositories::get_app_settings(conn)?;
+            Ok((devs, cams, views, settings))
         });
 
-        if let Ok((devices, cameras)) = res {
+        if let Ok((devices, cameras, views, settings)) = res {
             let mut by_dev: HashMap<Uuid, Vec<_>> = HashMap::new();
             for cam in cameras {
                 by_dev.entry(cam.device_id).or_default().push(cam);
@@ -148,7 +176,68 @@ impl AppController {
                     device,
                 })
                 .collect();
+
+            // Restore startup_view_id ONLY if it exists; never pick randomly if missing.
+            self.active_view_id = settings
+                .startup_view_id
+                .filter(|id| views.iter().any(|v| v.id == *id));
+            self.views = views;
+            self.settings = settings;
+            self.live_dirty = self.active_view_id.is_some();
         }
+    }
+
+    pub fn active_view(&self) -> Option<&View> {
+        let id = self.active_view_id?;
+        self.views.iter().find(|v| v.id == id)
+    }
+
+    pub fn devices_and_cameras_maps(&self) -> (HashMap<Uuid, Device>, HashMap<Uuid, Camera>) {
+        let mut devs = HashMap::new();
+        let mut cams = HashMap::new();
+        for group in &self.tree {
+            devs.insert(group.device.id, group.device.clone());
+            for cam in &group.cameras {
+                cams.insert(cam.id, cam.clone());
+            }
+        }
+        (devs, cams)
+    }
+
+    /// Decrypts passwords only for devices currently referenced by the active View.
+    pub fn decrypt_passwords_for_view(
+        &self,
+        view: &View,
+        cameras: &HashMap<Uuid, Camera>,
+    ) -> HashMap<Uuid, SecretString> {
+        let Some(dek) = self.dek.clone() else {
+            return HashMap::new();
+        };
+        let mut dev_ids: Vec<Uuid> = view
+            .slots
+            .iter()
+            .filter_map(|s| s.camera_id)
+            .filter_map(|cid| cameras.get(&cid))
+            .map(|c| c.device_id)
+            .collect();
+        dev_ids.sort_unstable();
+        dev_ids.dedup();
+
+        if dev_ids.is_empty() {
+            return HashMap::new();
+        }
+
+        self.db
+            .execute_blocking(move |conn| {
+                let mut out = HashMap::new();
+                for dev_id in dev_ids {
+                    if let Ok(pw) = repositories::get_device_password(conn, dev_id, &dek) {
+                        out.insert(dev_id, pw);
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap_or_default()
     }
 
     pub fn poll_events(&mut self) {
@@ -156,6 +245,26 @@ impl AppController {
             match ev {
                 AppEvent::TreeLoaded(tree) => {
                     self.tree = tree;
+                    self.live_dirty = true;
+                }
+                AppEvent::ViewsLoaded {
+                    views,
+                    settings,
+                    select_view_id,
+                } => {
+                    self.views = views;
+                    self.settings = settings;
+                    if let Some(id) = select_view_id {
+                        self.active_view_id = Some(id);
+                    } else if let Some(current) = self.active_view_id
+                        && !self.views.iter().any(|v| v.id == current)
+                    {
+                        self.active_view_id = None;
+                    }
+                    self.live_dirty = true;
+                }
+                AppEvent::ViewSaveFailed(err) => {
+                    self.last_error = Some(err);
                 }
                 AppEvent::ConnectionTested {
                     device_id,
@@ -214,6 +323,122 @@ impl AppController {
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn save_view_draft(&self, draft: ViewDraft, ctx: &egui::Context) {
+        let vm = self.view_manager.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+
+        self.runtime.spawn(async move {
+            match vm.save_draft(&draft).await {
+                Ok(saved) => {
+                    let _ = tx.send(AppEvent::StatusMessage(format!(
+                        "Saved View '{}'",
+                        saved.name
+                    )));
+                    if let (Ok(views), Ok(settings)) =
+                        (vm.list_views().await, vm.get_settings().await)
+                    {
+                        let _ = tx.send(AppEvent::ViewsLoaded {
+                            views,
+                            settings,
+                            select_view_id: Some(saved.id),
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ViewSaveFailed(format!("Save View failed: {e}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn duplicate_view(&self, source_id: Uuid, new_name: String, ctx: &egui::Context) {
+        let vm = self.view_manager.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+
+        self.runtime.spawn(async move {
+            match vm.duplicate_view(source_id, new_name).await {
+                Ok(dup) => {
+                    let _ = tx.send(AppEvent::StatusMessage(format!(
+                        "Duplicated View '{}'",
+                        dup.name
+                    )));
+                    if let (Ok(views), Ok(settings)) =
+                        (vm.list_views().await, vm.get_settings().await)
+                    {
+                        let _ = tx.send(AppEvent::ViewsLoaded {
+                            views,
+                            settings,
+                            select_view_id: Some(dup.id),
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(format!(
+                        "Duplicate View failed: {e}"
+                    )));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn delete_view(&self, view_id: Uuid, ctx: &egui::Context) {
+        let vm = self.view_manager.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+
+        self.runtime.spawn(async move {
+            match vm.delete_view(view_id).await {
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::StatusMessage("View deleted".to_string()));
+                    if let (Ok(views), Ok(settings)) =
+                        (vm.list_views().await, vm.get_settings().await)
+                    {
+                        let _ = tx.send(AppEvent::ViewsLoaded {
+                            views,
+                            settings,
+                            select_view_id: None,
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(format!("Delete View failed: {e}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn set_startup_view(&self, view_id: Option<Uuid>, ctx: &egui::Context) {
+        let vm = self.view_manager.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+
+        self.runtime.spawn(async move {
+            match vm.set_startup_view(view_id).await {
+                Ok(settings) => {
+                    let _ = tx.send(AppEvent::StatusMessage("Updated startup View".to_string()));
+                    if let Ok(views) = vm.list_views().await {
+                        let _ = tx.send(AppEvent::ViewsLoaded {
+                            views,
+                            settings,
+                            select_view_id: None,
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(format!(
+                        "Set startup View failed: {e}"
+                    )));
                 }
             }
             ctx.request_repaint();
@@ -407,6 +632,7 @@ impl AppController {
         let Some(mgr) = self.manager.clone() else {
             return;
         };
+        let vm = self.view_manager.clone();
         let reach = self.reachability.clone();
         let tx = self.event_tx.clone();
         let ctx = ctx.clone();
@@ -416,6 +642,15 @@ impl AppController {
                     let _ = tx.send(AppEvent::StatusMessage("NVR deleted".to_string()));
                     if let Ok(tree) = mgr.load_offline_tree(&reach).await {
                         let _ = tx.send(AppEvent::TreeLoaded(tree));
+                    }
+                    if let (Ok(views), Ok(settings)) =
+                        (vm.list_views().await, vm.get_settings().await)
+                    {
+                        let _ = tx.send(AppEvent::ViewsLoaded {
+                            views,
+                            settings,
+                            select_view_id: None,
+                        });
                     }
                 }
                 Err(e) => {
@@ -437,6 +672,7 @@ impl AppController {
                     self.last_error = Some(format!("Failed to reset DB credentials: {e}"));
                     return;
                 }
+                self.dek = Some(dek.clone());
                 self.manager = Some(Arc::new(DeviceManager::new(self.db.clone(), dek)));
                 self.key_error = None;
                 self.status_line =

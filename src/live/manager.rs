@@ -1,9 +1,8 @@
 //! Live View session manager binding `StreamKey` diff, `libmpv` cores, and `GlVideoTile`s.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::c_void;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use eframe::egui;
 use secrecy::{ExposeSecret, SecretString};
@@ -221,9 +220,15 @@ impl LiveManager {
                 self.slot_statuses
                     .insert(*pos, SlotStatus::Active(open_key.clone()));
             }
-            if let Ok(session) =
-                Self::open_session(ctx, frame, lib.clone(), raw_url, redacted.clone(), owners, rtsp_transport)
-            {
+            if let Ok(session) = Self::open_session(
+                ctx,
+                frame,
+                lib.clone(),
+                raw_url,
+                redacted.clone(),
+                owners,
+                rtsp_transport,
+            ) {
                 self.sessions.insert(open_key, session);
             }
         }
@@ -238,21 +243,10 @@ impl LiveManager {
         owners: BTreeSet<u8>,
         rtsp_transport: RtspTransport,
     ) -> Result<LiveSession, String> {
-        let core = MpvCore::new(lib.clone()).map_err(|e| e.to_string())?;
-        let transport = match rtsp_transport {
-            RtspTransport::Tcp => "tcp",
-            RtspTransport::Udp => "udp",
-        };
-        core.configure_live_defaults(transport)
+        let rtsp_tcp = rtsp_transport == RtspTransport::Tcp;
+        let core = MpvCore::new(lib, rtsp_tcp).map_err(|e| e.to_string())?;
+        let render_ctx = MpvRenderContext::new_opengl_for_frame(&core, frame, ctx.clone())
             .map_err(|e| e.to_string())?;
-
-        let render_ctx = MpvRenderContext::new(&core, ctx.clone(), |name| {
-            frame
-                .gl()
-                .map(|gl| gl.get_proc_address(name) as *mut c_void)
-                .unwrap_or(std::ptr::null_mut())
-        })
-        .map_err(|e| e.to_string())?;
 
         let tile = GlVideoTile::new(frame, 640, 360).map_err(|e| e.to_string())?;
         let mut health = StreamHealthTracker::new();
@@ -281,7 +275,9 @@ impl LiveManager {
         let now_inst = Instant::now();
 
         for session in self.sessions.values_mut() {
-            let _ = session.tile.ensure_size(frame, tile_w.max(64), tile_h.max(64));
+            let _ = session
+                .tile
+                .ensure_size(frame, tile_w.max(64), tile_h.max(64));
             if session.render_ctx.take_needs_render() {
                 if let Err(err) = session.tile.render(&session.render_ctx) {
                     let delay = session.health.on_error(
@@ -312,14 +308,8 @@ impl LiveManager {
                 && now_inst >= retry_at
             {
                 session.next_retry_at = None;
-                let transport = match session.rtsp_transport {
-                    RtspTransport::Tcp => "tcp",
-                    RtspTransport::Udp => "udp",
-                };
-                let _ = session.core.configure_live_defaults(transport);
+                let _ = session.rtsp_transport;
                 let _ = session.health.begin_connect();
-                // Retry uses `mpv` reload if url was loaded; full re-open can be triggered on next reconcile.
-                let _ = Duration::from_millis(0);
             }
         }
     }

@@ -75,7 +75,12 @@ impl ViewDraft {
         self.dirty = true;
     }
 
-    pub fn assign_camera(&mut self, position: u8, camera_id: Uuid, quality: StreamQuality) -> Result<(), ViewError> {
+    pub fn assign_camera(
+        &mut self,
+        position: u8,
+        camera_id: Uuid,
+        quality: StreamQuality,
+    ) -> Result<(), ViewError> {
         if position >= self.layout.count() {
             return Err(CoreError::InvalidSlotPosition {
                 position,
@@ -95,7 +100,11 @@ impl ViewDraft {
         Ok(())
     }
 
-    pub fn set_slot_quality(&mut self, position: u8, quality: StreamQuality) -> Result<(), ViewError> {
+    pub fn set_slot_quality(
+        &mut self,
+        position: u8,
+        quality: StreamQuality,
+    ) -> Result<(), ViewError> {
         if position >= self.layout.count() {
             return Err(CoreError::InvalidSlotPosition {
                 position,
@@ -135,10 +144,18 @@ impl ViewDraft {
     pub fn swap_slots(&mut self, a: u8, b: u8) -> Result<(), ViewError> {
         let max = self.layout.count();
         if a >= max {
-            return Err(CoreError::InvalidSlotPosition { position: a, layout: max }.into());
+            return Err(CoreError::InvalidSlotPosition {
+                position: a,
+                layout: max,
+            }
+            .into());
         }
         if b >= max {
-            return Err(CoreError::InvalidSlotPosition { position: b, layout: max }.into());
+            return Err(CoreError::InvalidSlotPosition {
+                position: b,
+                layout: max,
+            }
+            .into());
         }
         if a == b {
             return Ok(());
@@ -167,7 +184,11 @@ impl ViewDraft {
     }
 
     /// Resizes layout without auto-compacting cameras. Requires `confirm_drop == true` if cameras are out of bounds.
-    pub fn resize_layout(&mut self, target_layout: GridLayout, confirm_drop: bool) -> Result<(), ViewError> {
+    pub fn resize_layout(
+        &mut self,
+        target_layout: GridLayout,
+        confirm_drop: bool,
+    ) -> Result<(), ViewError> {
         let dropped = self.cameras_outside_layout(target_layout);
         if dropped > 0 && !confirm_drop {
             return Err(ViewError::ShrinkConfirmationRequired {
@@ -216,7 +237,10 @@ impl ViewManager {
     }
 
     pub async fn list_views(&self) -> Result<Vec<View>, ViewError> {
-        Ok(self.db.execute(|conn| repositories::list_views(conn)).await?)
+        Ok(self
+            .db
+            .execute(|conn| repositories::list_views(conn))
+            .await?)
     }
 
     pub async fn save_draft(&self, draft: &ViewDraft) -> Result<View, ViewError> {
@@ -232,7 +256,11 @@ impl ViewManager {
             .ok_or(ViewError::NotFound(view_id))
     }
 
-    pub async fn duplicate_view(&self, source_id: Uuid, new_name: String) -> Result<View, ViewError> {
+    pub async fn duplicate_view(
+        &self,
+        source_id: Uuid,
+        new_name: String,
+    ) -> Result<View, ViewError> {
         let views = self.list_views().await?;
         let src = views
             .into_iter()
@@ -276,7 +304,10 @@ impl ViewManager {
             .await?)
     }
 
-    pub async fn set_startup_view(&self, startup_view_id: Option<Uuid>) -> Result<AppSettings, ViewError> {
+    pub async fn set_startup_view(
+        &self,
+        startup_view_id: Option<Uuid>,
+    ) -> Result<AppSettings, ViewError> {
         Ok(self
             .db
             .execute(move |conn| {
@@ -382,10 +413,17 @@ mod tests {
         assert_eq!(dup.slots[0].position, 2);
         assert_eq!(dup.slots[0].camera_id, Some(cam.id));
 
-        let settings = mgr.set_startup_view(Some(saved.id)).await.expect("set startup");
+        let settings = mgr
+            .set_startup_view(Some(saved.id))
+            .await
+            .expect("set startup");
         assert_eq!(settings.startup_view_id, Some(saved.id));
 
-        assert!(mgr.delete_view(saved.id).await.expect("delete default view"));
+        assert!(
+            mgr.delete_view(saved.id)
+                .await
+                .expect("delete default view")
+        );
         let after = mgr.get_settings().await.expect("get settings");
         assert_eq!(after.startup_view_id, None);
     }
