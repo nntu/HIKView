@@ -1,5 +1,6 @@
 //! G1–G3 UI: Dark Surveillance Theme, Offline Device Tree, Saved Views, Draft Editor, Live Grid & Playback.
 
+pub mod i18n;
 pub mod theme;
 
 const APP_VERSION: &str = env!("HIKVIEW_FULL_VERSION");
@@ -122,6 +123,7 @@ pub struct HikViewApp {
     security_new_pw: String,
     security_confirm_pw: String,
     security_feedback: Option<(bool, String)>,
+    i18n: i18n::LanguageRegistry,
     theme_applied: bool,
 }
 
@@ -155,8 +157,18 @@ impl HikViewApp {
             security_new_pw: String::new(),
             security_confirm_pw: String::new(),
             security_feedback: None,
+            i18n: i18n::LanguageRegistry::load_default_and_disk(),
             theme_applied: false,
         }
+    }
+
+    fn t(&self) -> i18n::Texts {
+        self.i18n.get(&self.controller.settings.ui_language).clone()
+    }
+
+    fn apply_language_fonts(&self, ctx: &egui::Context) {
+        let preferred = self.t().preferred_fonts();
+        theme::configure_unicode_fonts(ctx, &preferred);
     }
 
     fn switch_to_view(&mut self, view_id: Uuid) {
@@ -237,13 +249,27 @@ impl HikViewApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let t = self.t();
+                    let current_lang = self.controller.settings.ui_language.clone();
+                    let lang_choices: Vec<(String, String, String)> = self
+                        .i18n
+                        .packs()
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.code.clone(),
+                                p.texts.short_label.clone(),
+                                p.texts.language_name.clone(),
+                            )
+                        })
+                        .collect();
                     let toggle_label = if self.sidebar_visible { "◀" } else { "▶" };
                     let toggle_tip = if self.sidebar_visible {
-                        "Hide left sidebar (Ctrl+B)"
+                        &t.hide_sidebar_tip.as_str()
                     } else {
-                        "Show left sidebar (Ctrl+B)"
+                        &t.show_sidebar_tip.as_str()
                     };
-                    if ui.button(toggle_label).on_hover_text(toggle_tip).clicked() {
+                    if ui.button(toggle_label).on_hover_text(*toggle_tip).clicked() {
                         self.sidebar_visible = !self.sidebar_visible;
                     }
                     if let Some(tex) = &self.logo_tex {
@@ -260,17 +286,17 @@ impl HikViewApp {
                     );
                     status_pill(ui, &format!("v{APP_VERSION}"), STATUS_MUTED);
                     let (mode_label, mode_color) = if self.show_about {
-                        ("ABOUT", ACCENT_BLUE)
+                        (&t.mode_about.as_str(), ACCENT_BLUE)
                     } else if self.controller.is_locked {
-                        ("LOCKED", STATUS_WARN)
+                        (&t.mode_locked.as_str(), STATUS_WARN)
                     } else if self.nvr_form.is_some() {
-                        ("NVR CONFIG", ACCENT_BLUE)
+                        (&t.mode_nvr_config.as_str(), ACCENT_BLUE)
                     } else if self.playback_camera_id.is_some() {
-                        ("PLAYBACK", STATUS_WARN)
+                        (&t.mode_playback.as_str(), STATUS_WARN)
                     } else if self.view_draft.is_some() {
-                        ("VIEW EDITOR", ACCENT_BLUE)
+                        (&t.mode_view_editor.as_str(), ACCENT_BLUE)
                     } else {
-                        ("LIVE MONITOR", STATUS_OK)
+                        (&t.mode_live.as_str(), STATUS_OK)
                     };
                     status_pill(ui, mode_label, mode_color);
 
@@ -283,9 +309,12 @@ impl HikViewApp {
                         TEXT_MUTED
                     };
                     ui.label(
-                        egui::RichText::new(format!("Streams: {active_streams}/{max_streams}"))
-                            .size(12.0)
-                            .color(budget_color),
+                        egui::RichText::new(format!(
+                            "{}: {active_streams}/{max_streams}",
+                            t.streams_label
+                        ))
+                        .size(12.0)
+                        .color(budget_color),
                     );
                     let transport = match self.controller.settings.rtsp_transport {
                         RtspTransport::Tcp => "RTSP/TCP",
@@ -294,43 +323,62 @@ impl HikViewApp {
                     status_pill(ui, transport, STATUS_MUTED);
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.selectable_label(self.show_about, "About").clicked() {
+                        if ui
+                            .small_button("↻")
+                            .on_hover_text(&t.btn_reload_langs)
+                            .clicked()
+                        {
+                            self.i18n.reload();
+                            self.apply_language_fonts(ctx);
+                        }
+                        for (code, short_lbl, full_name) in lang_choices.into_iter().rev() {
+                            if ui
+                                .selectable_label(current_lang == code, &short_lbl)
+                                .on_hover_text(&full_name)
+                                .clicked()
+                            {
+                                self.controller.set_ui_language(code, ctx);
+                                self.apply_language_fonts(ctx);
+                            }
+                        }
+                        ui.separator();
+                        if ui.selectable_label(self.show_about, &t.btn_about).clicked() {
                             self.show_about = !self.show_about;
                         }
-                        if ui.button("Settings").clicked() {
+                        if ui.button(&t.btn_settings).clicked() {
                             self.settings_form = Some((
                                 self.controller.settings.max_active_streams,
                                 self.controller.settings.rtsp_transport,
                             ));
                         }
-                        if ui.button("Backup DB").clicked() {
+                        if ui.button(&t.btn_backup_db).clicked() {
                             self.controller.backup_database_now();
                         }
-                        if primary_button(ui, "+ Add NVR").clicked() {
+                        if primary_button(ui, &t.btn_add_nvr).clicked() {
                             self.show_about = false;
                             self.playback_camera_id = None;
                             self.playback.stop();
                             self.view_draft = None;
                             self.nvr_form = Some(NvrFormState::new_blank());
                         }
-                        if ui.button("+ New View").clicked() {
+                        if ui.button(&t.btn_new_view).clicked() {
                             let order = self.controller.views.len() as i64;
                             self.playback_camera_id = None;
                             self.playback.stop();
                             self.view_draft = Some(ViewDraft::new_empty(
-                                format!("View {}", order + 1),
+                                format!("{} {}", t.default_view_prefix, order + 1),
                                 GridLayout::Four,
                                 order,
                             ));
                             self.selected_slot = Some(0);
                         }
-                        let _ = ctx;
                     });
                 });
             });
     }
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let t = self.t();
         egui::Panel::left("device_tree_panel")
             .resizable(true)
             .default_size(320.0)
@@ -339,7 +387,7 @@ impl HikViewApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("SAVED VIEWS")
+                        egui::RichText::new(&t.sec_saved_views)
                             .size(11.5)
                             .strong()
                             .color(TEXT_MUTED),
@@ -352,7 +400,7 @@ impl HikViewApp {
 
                 if views.is_empty() {
                     ui.label(
-                        egui::RichText::new("No Saved Views yet. Click '+ New View' above.")
+                        egui::RichText::new(&t.empty_saved_views)
                             .size(12.0)
                             .color(TEXT_MUTED),
                     );
@@ -397,15 +445,15 @@ impl HikViewApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.small_button("Del").clicked() {
+                                            if ui.small_button(&t.btn_del).clicked() {
                                                 self.pending_delete_view =
                                                     Some((view.id, view.name.clone()));
                                             }
                                             if ui
                                                 .small_button(if is_startup {
-                                                    "Unpin"
+                                                    &t.btn_unpin
                                                 } else {
-                                                    "Pin"
+                                                    &t.btn_pin
                                                 })
                                                 .clicked()
                                             {
@@ -413,14 +461,14 @@ impl HikViewApp {
                                                     if is_startup { None } else { Some(view.id) };
                                                 self.controller.set_startup_view(next, ctx);
                                             }
-                                            if ui.small_button("Dup").clicked() {
+                                            if ui.small_button(&t.btn_dup).clicked() {
                                                 self.controller.duplicate_view(
                                                     view.id,
-                                                    format!("{} Copy", view.name),
+                                                    format!("{} ({})", view.name, t.copy_suffix),
                                                     ctx,
                                                 );
                                             }
-                                            if ui.small_button("Edit").clicked() {
+                                            if ui.small_button(&t.btn_edit).clicked() {
                                                 self.playback_camera_id = None;
                                                 self.playback.stop();
                                                 self.view_draft = Some(ViewDraft::from_saved(view));
@@ -438,14 +486,14 @@ impl HikViewApp {
                 ui.add_space(4.0);
 
                 ui.label(
-                    egui::RichText::new("DEVICES & CAMERAS")
+                    egui::RichText::new(&t.sec_devices_cameras)
                         .size(11.5)
                         .strong()
                         .color(TEXT_MUTED),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.tree_filter)
-                        .hint_text("Filter NVR, host, or camera...")
+                        .hint_text(&t.filter_hint)
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(4.0);
@@ -457,7 +505,7 @@ impl HikViewApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if tree_snapshot.is_empty() {
                         ui.label(
-                            egui::RichText::new("No NVRs configured. Click '+ Add NVR' to start.")
+                            egui::RichText::new(&t.empty_nvrs)
                                 .size(12.0)
                                 .color(TEXT_MUTED),
                         );
@@ -485,10 +533,10 @@ impl HikViewApp {
                         }
 
                         let (reach_label, reach_color) = match group.reachability {
-                            DeviceReachability::Unknown => ("Cached", STATUS_MUTED),
-                            DeviceReachability::Reachable => ("Online", STATUS_OK),
-                            DeviceReachability::AuthError => ("AuthErr", STATUS_ERR),
-                            DeviceReachability::Offline => ("Offline", STATUS_WARN),
+                            DeviceReachability::Unknown => (&t.reach_cached, STATUS_MUTED),
+                            DeviceReachability::Reachable => (&t.reach_online, STATUS_OK),
+                            DeviceReachability::AuthError => (&t.reach_auth_err, STATUS_ERR),
+                            DeviceReachability::Offline => (&t.reach_offline, STATUS_WARN),
                         };
 
                         egui::Frame::NONE
@@ -521,13 +569,13 @@ impl HikViewApp {
                                 );
 
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.small_button("Test").clicked() {
+                                    if ui.small_button(&t.btn_test).clicked() {
                                         self.controller.test_device(dev.id, ctx);
                                     }
-                                    if ui.small_button("Discover").clicked() {
+                                    if ui.small_button(&t.btn_discover).clicked() {
                                         self.controller.discover_device(dev.id, ctx);
                                     }
-                                    if ui.small_button("+ Cam").clicked() {
+                                    if ui.small_button(&t.btn_add_cam).clicked() {
                                         self.manual_form = Some(ManualCamFormState {
                                             device_id: dev.id,
                                             device_name: dev.name.clone(),
@@ -538,14 +586,14 @@ impl HikViewApp {
                                             local_error: None,
                                         });
                                     }
-                                    if ui.small_button("Edit").clicked() {
+                                    if ui.small_button(&t.btn_edit).clicked() {
                                         self.show_about = false;
                                         self.playback_camera_id = None;
                                         self.playback.stop();
                                         self.view_draft = None;
                                         self.nvr_form = Some(NvrFormState::from_device(dev));
                                     }
-                                    if ui.small_button("Del").clicked() {
+                                    if ui.small_button(&t.btn_del).clicked() {
                                         self.controller.request_delete_preview(
                                             dev.id,
                                             dev.name.clone(),
@@ -589,14 +637,16 @@ impl HikViewApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui.small_button("Alias").clicked() {
+                                                if ui.small_button(&t.btn_alias).clicked() {
                                                     self.alias_form = Some((
                                                         cam.id,
                                                         cam.name.clone(),
                                                         cam.alias.clone().unwrap_or_default(),
                                                     ));
                                                 }
-                                                if !in_editor && ui.small_button("Play").clicked() {
+                                                if !in_editor
+                                                    && ui.small_button(&t.btn_play).clicked()
+                                                {
                                                     let devs =
                                                         Arc::clone(&self.controller.devices_by_id);
                                                     let cams =
@@ -625,6 +675,7 @@ impl HikViewApp {
         let Some(mut draft) = self.view_draft.take() else {
             return;
         };
+        let t = self.t();
         let mut keep_open = true;
 
         egui::Frame::NONE
@@ -636,15 +687,15 @@ impl HikViewApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(if draft.is_new {
-                            "New Custom View"
+                            &t.new_custom_view
                         } else {
-                            "Edit Custom View"
+                            &t.edit_custom_view
                         })
                         .strong()
                         .size(15.0),
                     );
                     ui.separator();
-                    ui.label("Name:");
+                    ui.label(&t.label_name);
                     let mut name_buf = draft.name.clone();
                     if ui
                         .add(egui::TextEdit::singleline(&mut name_buf).desired_width(180.0))
@@ -654,7 +705,7 @@ impl HikViewApp {
                     }
 
                     ui.separator();
-                    ui.label("Grid:");
+                    ui.label(&t.label_grid);
                     for layout in [
                         GridLayout::One,
                         GridLayout::Four,
@@ -684,17 +735,17 @@ impl HikViewApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(&t.btn_cancel).clicked() {
                             keep_open = false;
                         }
-                        if primary_button(ui, "Save View").clicked() {
+                        if primary_button(ui, &t.btn_save_view).clicked() {
                             self.controller.save_view_draft(draft.clone(), ctx);
                             keep_open = false;
                         }
                     });
                 });
                 ui.label(
-                    egui::RichText::new("Select a slot and click or drag a camera from the left Device Tree. Drag slots onto each other to swap.")
+                    egui::RichText::new(&t.view_editor_hint)
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
@@ -733,9 +784,13 @@ impl HikViewApp {
                             if ui
                                 .selectable_label(
                                     is_selected,
-                                    egui::RichText::new(format!("SLOT {:02}", pos + 1))
-                                        .size(11.5)
-                                        .strong(),
+                                    egui::RichText::new(format!(
+                                        "{} {:02}",
+                                        t.slot_prefix,
+                                        pos + 1
+                                    ))
+                                    .size(11.5)
+                                    .strong(),
                                 )
                                 .clicked()
                             {
@@ -759,10 +814,10 @@ impl HikViewApp {
                                 cameras
                                     .get(&cid)
                                     .map(|c| format!("CH {} · {}", c.channel_id, c.display_name()))
-                                    .unwrap_or_else(|| format!("Missing camera {cid}")),
+                                    .unwrap_or_else(|| format!("{} {cid}", t.missing_camera)),
                                 false,
                             ),
-                            None => ("Drop or click camera".to_string(), true),
+                            None => (t.drop_or_click_cam.to_string(), true),
                         };
 
                         ui.dnd_drag_source(
@@ -784,9 +839,9 @@ impl HikViewApp {
                                     [StreamQuality::Auto, StreamQuality::Main, StreamQuality::Sub]
                                 {
                                     let label = match q {
-                                        StreamQuality::Auto => "Auto",
-                                        StreamQuality::Main => "Main",
-                                        StreamQuality::Sub => "Sub",
+                                        StreamQuality::Auto => &t.quality_auto,
+                                        StreamQuality::Main => &t.quality_main,
+                                        StreamQuality::Sub => &t.quality_sub,
                                     };
                                     if ui.selectable_label(current_q == q, label).clicked() {
                                         let _ = draft.set_slot_quality(pos, q);
@@ -848,6 +903,7 @@ impl HikViewApp {
             );
         }
 
+        let t = self.t();
         let Some(view) = self.controller.active_view().cloned() else {
             egui::Frame::NONE
                 .fill(BG_SURFACE)
@@ -855,19 +911,18 @@ impl HikViewApp {
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::same(24))
                 .show(ui, |ui| {
-                    ui.heading("Welcome to HikView");
+                    ui.heading(&t.welcome_title);
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Offline Registry: {} NVR(s) · {} Saved View(s)",
+                        egui::RichText::new(t.format_offline_summary(
                             self.controller.tree.len(),
-                            self.controller.views.len()
+                            self.controller.views.len(),
                         ))
                         .color(TEXT_MUTED),
                     );
                     ui.add_space(10.0);
-                    ui.label("1. Add an NVR or select an existing NVR on the left to Test/Discover cameras.");
-                    ui.label("2. Create or select a Saved View to start live multi-camera monitoring.");
+                    ui.label(&t.welcome_step_1);
+                    ui.label(&t.welcome_step_2);
                 });
             return;
         };
@@ -889,20 +944,24 @@ impl HikViewApp {
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(&view.name).size(15.0).strong());
-            status_pill(ui, &format!("{} Grid", view.layout.count()), ACCENT_BLUE);
+            status_pill(
+                ui,
+                &format!("{} {}", view.layout.count(), t.grid_suffix),
+                ACCENT_BLUE,
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Reload").clicked() {
+                if ui.button(&t.btn_reload).clicked() {
                     self.controller.live_dirty = true;
                 }
-                if ui.button("Stop All").clicked() {
+                if ui.button(&t.btn_stop_all).clicked() {
                     self.live.stop_all();
                 }
-                if ui.button("Edit View").clicked() {
+                if ui.button(&t.btn_edit_view).clicked() {
                     self.view_draft = Some(ViewDraft::from_saved(&view));
                     self.selected_slot = Some(0);
                 }
                 if let Some(fs) = self.fullscreen_slot
-                    && primary_button(ui, &format!("Exit Fullscreen (Slot {})", fs + 1)).clicked()
+                    && primary_button(ui, &t.format_exit_fullscreen(fs + 1)).clicked()
                 {
                     self.fullscreen_slot = None;
                     self.controller.live_dirty = true;
@@ -957,11 +1016,12 @@ impl HikViewApp {
         devices: &HashMap<Uuid, Device>,
         cameras: &HashMap<Uuid, Camera>,
     ) {
+        let t = self.t();
         let status = self.live.slot_status(pos);
         let cam_title = camera_id
             .and_then(|id| cameras.get(&id))
             .map(|c| format!("CH {} · {}", c.channel_id, c.display_name()))
-            .unwrap_or_else(|| format!("Slot {}", pos + 1));
+            .unwrap_or_else(|| format!("{} {}", t.slot_prefix, pos + 1));
 
         egui::Frame::NONE
             .fill(BG_CANVAS)
@@ -990,7 +1050,7 @@ impl HikViewApp {
                                         (format!("STALE @{last_frame_ms}ms"), STATUS_WARN)
                                     }
                                     StreamLifecycleState::AuthError(_) => {
-                                        ("AUTH ERR".to_string(), STATUS_ERR)
+                                        (t.slot_auth_err.to_string(), STATUS_ERR)
                                     }
                                     StreamLifecycleState::Reconnecting { attempt, .. } => {
                                         (format!("RETRY #{attempt}"), STATUS_WARN)
@@ -1002,12 +1062,12 @@ impl HikViewApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if !is_fullscreen && ui.small_button("Full").clicked() {
+                                    if !is_fullscreen && ui.small_button(&t.btn_full).clicked() {
                                         self.fullscreen_slot = Some(pos);
                                         self.controller.live_dirty = true;
                                     }
                                     if let Some(cid) = camera_id
-                                        && ui.small_button("Play").clicked()
+                                        && ui.small_button(&t.btn_play).clicked()
                                     {
                                         self.enter_playback(cid, devices, cameras, ctx, false);
                                     }
@@ -1015,16 +1075,16 @@ impl HikViewApp {
                             );
                         }
                         SlotStatus::Empty => {
-                            status_pill(ui, "Empty", STATUS_MUTED);
+                            status_pill(ui, &t.slot_empty_badge, STATUS_MUTED);
                         }
                         SlotStatus::CameraUnavailable(_) => {
-                            status_pill(ui, "Unavailable", STATUS_WARN);
+                            status_pill(ui, &t.slot_unavailable, STATUS_WARN);
                         }
                         SlotStatus::BudgetExceeded => {
-                            status_pill(ui, "Budget Cap", STATUS_ERR);
+                            status_pill(ui, &t.slot_budget_cap, STATUS_ERR);
                         }
                         SlotStatus::MediaLibraryMissing(_) => {
-                            status_pill(ui, "No libmpv", STATUS_ERR);
+                            status_pill(ui, &t.slot_no_libmpv, STATUS_ERR);
                         }
                     }
                 });
@@ -1038,11 +1098,11 @@ impl HikViewApp {
                     ui.allocate_ui(body_size, |ui| {
                         ui.centered_and_justified(|ui| {
                             let msg = match status {
-                                SlotStatus::Empty => "Empty Slot",
+                                SlotStatus::Empty => t.slot_empty_body.as_str(),
                                 SlotStatus::CameraUnavailable(ref r) => r.as_str(),
-                                SlotStatus::BudgetExceeded => "Max stream budget reached",
+                                SlotStatus::BudgetExceeded => t.slot_budget_body.as_str(),
                                 SlotStatus::MediaLibraryMissing(ref e) => e.as_str(),
-                                SlotStatus::Active(_) => "Connecting RTSP stream...",
+                                SlotStatus::Active(_) => t.slot_connecting.as_str(),
                             };
                             ui.label(egui::RichText::new(msg).size(12.0).color(TEXT_MUTED));
                         });
@@ -1057,27 +1117,27 @@ impl HikViewApp {
         self.render_settings_dialog(ctx);
         self.render_delete_dialog(ctx);
 
+        let t = self.t();
         if let Some((target_layout, dropped_count)) = self.pending_shrink_confirm {
-            egui::Window::new("Confirm Layout Shrink")
+            egui::Window::new(&t.dlg_shrink_title)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Shrinking layout to {} will remove {} assigned camera(s) outside the new bounds.",
-                        target_layout.count(),
-                        dropped_count
-                    ));
+                    ui.label(t.format_shrink_confirm(target_layout.count(), dropped_count));
                     ui.horizontal(|ui| {
-                        if primary_button(ui, "Confirm Shrink").clicked() {
+                        if primary_button(ui, &t.btn_confirm_shrink).clicked() {
                             if let Some(draft) = &mut self.view_draft {
                                 let _ = draft.resize_layout(target_layout, true);
-                                if self.selected_slot.is_some_and(|s| s >= target_layout.count()) {
+                                if self
+                                    .selected_slot
+                                    .is_some_and(|s| s >= target_layout.count())
+                                {
                                     self.selected_slot = Some(0);
                                 }
                             }
                             self.pending_shrink_confirm = None;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(&t.btn_cancel).clicked() {
                             self.pending_shrink_confirm = None;
                         }
                     });
@@ -1085,13 +1145,13 @@ impl HikViewApp {
         }
 
         if let Some(target_view_id) = self.pending_unsaved_switch {
-            egui::Window::new("Unsaved View Changes")
+            egui::Window::new(&t.dlg_unsaved_title)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label("You have unsaved edits in the current View draft.");
+                    ui.label(&t.dlg_unsaved_msg);
                     ui.horizontal(|ui| {
-                        if primary_button(ui, "Save & Switch").clicked() {
+                        if primary_button(ui, &t.btn_save_and_switch).clicked() {
                             if let Some(draft) = self.view_draft.take() {
                                 self.controller.save_view_draft(draft, ctx);
                             }
@@ -1099,13 +1159,13 @@ impl HikViewApp {
                             self.controller.live_dirty = true;
                             self.pending_unsaved_switch = None;
                         }
-                        if ui.button("Discard & Switch").clicked() {
+                        if ui.button(&t.btn_discard_and_switch).clicked() {
                             self.view_draft = None;
                             self.controller.active_view_id = Some(target_view_id);
                             self.controller.live_dirty = true;
                             self.pending_unsaved_switch = None;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(&t.btn_cancel).clicked() {
                             self.pending_unsaved_switch = None;
                         }
                     });
@@ -1113,20 +1173,20 @@ impl HikViewApp {
         }
 
         if let Some((view_id, view_name)) = self.pending_delete_view.clone() {
-            egui::Window::new("Confirm Delete View")
+            egui::Window::new(&t.dlg_del_view_title)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(format!("Delete Saved View '{view_name}'?"));
+                    ui.label(t.format_delete_view_confirm(&view_name));
                     ui.horizontal(|ui| {
-                        if primary_button(ui, "Confirm Delete").clicked() {
+                        if primary_button(ui, &t.btn_confirm_delete).clicked() {
                             self.controller.delete_view(view_id, ctx);
                             if self.view_draft.as_ref().is_some_and(|d| d.id == view_id) {
                                 self.view_draft = None;
                             }
                             self.pending_delete_view = None;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(&t.btn_cancel).clicked() {
                             self.pending_delete_view = None;
                         }
                     });
@@ -1143,19 +1203,20 @@ impl HikViewApp {
         let Some(mut form) = self.nvr_form.take() else {
             return;
         };
+        let t = self.t();
         let mut keep_open = true;
         let title = if form.editing_id.is_some() {
-            format!("Edit NVR — {}", form.name)
+            format!("{} — {}", t.edit_nvr_prefix, form.name)
         } else {
-            "Add New NVR".to_string()
+            t.add_new_nvr.to_string()
         };
 
         ui.horizontal(|ui| {
-            if ui.button("← Back").clicked() {
+            if ui.button(&t.btn_back).clicked() {
                 keep_open = false;
             }
             ui.label(egui::RichText::new(&title).size(16.0).strong());
-            status_pill(ui, "NVR CONFIG", ACCENT_BLUE);
+            status_pill(ui, &t.mode_nvr_config, ACCENT_BLUE);
         });
         ui.add_space(8.0);
 
@@ -1168,7 +1229,7 @@ impl HikViewApp {
                 .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new("CONNECTION & CREDENTIALS")
+                        egui::RichText::new(&t.sec_conn_creds)
                             .size(11.5)
                             .strong()
                             .color(TEXT_MUTED),
@@ -1179,42 +1240,42 @@ impl HikViewApp {
                         .num_columns(2)
                         .spacing([16.0, 8.0])
                         .show(ui, |ui| {
-                            ui.label("Name:");
+                            ui.label(&t.label_name);
                             ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(280.0));
                             ui.end_row();
 
-                            ui.label("Host / IP:");
+                            ui.label(&t.label_host_ip);
                             ui.add(egui::TextEdit::singleline(&mut form.host).desired_width(280.0));
                             ui.end_row();
 
-                            ui.label("Scheme:");
+                            ui.label(&t.label_scheme);
                             ui.horizontal(|ui| {
                                 ui.radio_value(&mut form.scheme, HttpScheme::Http, "HTTP");
                                 ui.radio_value(&mut form.scheme, HttpScheme::Https, "HTTPS");
                             });
                             ui.end_row();
 
-                            ui.label("HTTP Port:");
+                            ui.label(&t.label_http_port);
                             ui.add(
                                 egui::TextEdit::singleline(&mut form.http_port)
                                     .desired_width(100.0),
                             );
                             ui.end_row();
 
-                            ui.label("RTSP Port:");
+                            ui.label(&t.label_rtsp_port);
                             ui.add(
                                 egui::TextEdit::singleline(&mut form.rtsp_port)
                                     .desired_width(100.0),
                             );
                             ui.end_row();
 
-                            ui.label("Username:");
+                            ui.label(&t.label_username);
                             ui.add(
                                 egui::TextEdit::singleline(&mut form.username).desired_width(220.0),
                             );
                             ui.end_row();
 
-                            ui.label("Password:");
+                            ui.label(&t.label_password);
                             ui.add(
                                 egui::TextEdit::singleline(&mut form.password)
                                     .password(true)
@@ -1222,19 +1283,17 @@ impl HikViewApp {
                             );
                             ui.end_row();
 
-                            ui.label("Enabled:");
-                            ui.checkbox(&mut form.enabled, "Allow live/playback connections");
+                            ui.label(&t.label_enabled);
+                            ui.checkbox(&mut form.enabled, &t.chk_allow_conn);
                             ui.end_row();
                         });
 
                     if form.editing_id.is_some() {
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(
-                                "Leave password blank to keep existing encrypted credential.",
-                            )
-                            .size(11.5)
-                            .color(TEXT_MUTED),
+                            egui::RichText::new(&t.hint_keep_password)
+                                .size(11.5)
+                                .color(TEXT_MUTED),
                         );
                     }
 
@@ -1245,7 +1304,7 @@ impl HikViewApp {
 
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Test Connection").clicked() {
+                        if ui.button(&t.btn_test_conn).clicked() {
                             form.local_error = None;
                             match form.http_port.trim().parse::<u16>() {
                                 Ok(port) if port > 0 => {
@@ -1258,11 +1317,13 @@ impl HikViewApp {
                                         ctx,
                                     );
                                 }
-                                _ => form.local_error = Some("Invalid HTTP port".to_string()),
+                                _ => {
+                                    form.local_error = Some(t.err_invalid_http_port.to_string());
+                                }
                             }
                         }
 
-                        if primary_button(ui, "Save NVR").clicked() {
+                        if primary_button(ui, &t.btn_save_nvr).clicked() {
                             form.local_error = None;
                             let http_port = form.http_port.trim().parse::<u16>().unwrap_or(0);
                             let rtsp_port = form.rtsp_port.trim().parse::<u16>().unwrap_or(0);
@@ -1293,7 +1354,7 @@ impl HikViewApp {
                             }
                         }
 
-                        if ui.button("Save & Discover Cameras").clicked() {
+                        if ui.button(&t.btn_save_discover).clicked() {
                             form.local_error = None;
                             let http_port = form.http_port.trim().parse::<u16>().unwrap_or(0);
                             let rtsp_port = form.rtsp_port.trim().parse::<u16>().unwrap_or(0);
@@ -1325,7 +1386,7 @@ impl HikViewApp {
                             }
                         }
 
-                        if ui.button("Close").clicked() {
+                        if ui.button(&t.btn_close).clicked() {
                             keep_open = false;
                         }
                     });
@@ -1341,10 +1402,8 @@ impl HikViewApp {
                 .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
                     if let Some(dev_id) = form.editing_id {
-                        let mut dev_cams: Vec<&Camera> = cameras
-                            .values()
-                            .filter(|c| c.device_id == dev_id)
-                            .collect();
+                        let mut dev_cams: Vec<&Camera> =
+                            cameras.values().filter(|c| c.device_id == dev_id).collect();
                         dev_cams.sort_by(|a, b| {
                             let na = a.channel_id.parse::<u64>().unwrap_or(u64::MAX);
                             let nb = b.channel_id.parse::<u64>().unwrap_or(u64::MAX);
@@ -1354,7 +1413,8 @@ impl HikViewApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "CAMERA INVENTORY ({})",
+                                    "{} ({})",
+                                    t.sec_cam_inventory,
                                     dev_cams.len()
                                 ))
                                 .size(11.5)
@@ -1364,7 +1424,7 @@ impl HikViewApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("+ Manual Camera").clicked() {
+                                    if ui.button(&t.btn_manual_cam).clicked() {
                                         self.manual_form = Some(ManualCamFormState {
                                             device_id: dev_id,
                                             device_name: form.name.clone(),
@@ -1375,7 +1435,7 @@ impl HikViewApp {
                                             local_error: None,
                                         });
                                     }
-                                    if primary_button(ui, "Discover / Refresh Cameras").clicked() {
+                                    if primary_button(ui, &t.btn_discover_refresh).clicked() {
                                         self.controller.discover_device(dev_id, ctx);
                                     }
                                 },
@@ -1384,12 +1444,7 @@ impl HikViewApp {
                         ui.add_space(6.0);
 
                         if dev_cams.is_empty() {
-                            ui.label(
-                                egui::RichText::new(
-                                    "No cameras in registry for this NVR yet. Click 'Discover / Refresh Cameras' or '+ Manual Camera'.",
-                                )
-                                .color(TEXT_MUTED),
-                            );
+                            ui.label(egui::RichText::new(&t.empty_cam_inventory).color(TEXT_MUTED));
                         } else {
                             egui::Grid::new("nvr_camera_list_grid")
                                 .num_columns(7)
@@ -1397,8 +1452,13 @@ impl HikViewApp {
                                 .spacing([14.0, 6.0])
                                 .show(ui, |ui| {
                                     for h in [
-                                        "CH", "Name / Alias", "Main", "Sub", "Source", "Status",
-                                        "Actions",
+                                        &t.col_ch,
+                                        &t.col_name_alias,
+                                        &t.col_main,
+                                        &t.col_sub,
+                                        &t.col_source,
+                                        &t.col_status,
+                                        &t.col_actions,
                                     ] {
                                         ui.label(
                                             egui::RichText::new(h)
@@ -1412,30 +1472,30 @@ impl HikViewApp {
                                     for cam in dev_cams {
                                         ui.label(egui::RichText::new(&cam.channel_id).strong());
                                         ui.label(cam.display_name());
-                                        ui.label(
-                                            cam.main_stream_id.as_deref().unwrap_or("-"),
-                                        );
-                                        ui.label(
-                                            cam.sub_stream_id.as_deref().unwrap_or("-"),
-                                        );
+                                        ui.label(cam.main_stream_id.as_deref().unwrap_or("-"));
+                                        ui.label(cam.sub_stream_id.as_deref().unwrap_or("-"));
                                         ui.label(cam.source.as_str());
                                         let (st_label, st_color) = match cam.availability {
-                                            Availability::Available => ("Available", STATUS_OK),
-                                            Availability::Unavailable => {
-                                                ("Unavailable", STATUS_WARN)
+                                            Availability::Available => {
+                                                (&t.avail_available, STATUS_OK)
                                             }
-                                            Availability::Unknown => ("Unknown", STATUS_MUTED),
+                                            Availability::Unavailable => {
+                                                (&t.avail_unavailable, STATUS_WARN)
+                                            }
+                                            Availability::Unknown => {
+                                                (&t.avail_unknown, STATUS_MUTED)
+                                            }
                                         };
                                         status_pill(ui, st_label, st_color);
                                         ui.horizontal(|ui| {
-                                            if ui.small_button("Alias").clicked() {
+                                            if ui.small_button(&t.btn_alias).clicked() {
                                                 self.alias_form = Some((
                                                     cam.id,
                                                     cam.name.clone(),
                                                     cam.alias.clone().unwrap_or_default(),
                                                 ));
                                             }
-                                            if ui.small_button("Play").clicked() {
+                                            if ui.small_button(&t.btn_play).clicked() {
                                                 let devs =
                                                     Arc::clone(&self.controller.devices_by_id);
                                                 let cams =
@@ -1451,12 +1511,7 @@ impl HikViewApp {
                                 });
                         }
                     } else {
-                        ui.label(
-                            egui::RichText::new(
-                                "Save the NVR first (or click 'Save & Discover Cameras') to list and manage its cameras here.",
-                            )
-                            .color(TEXT_MUTED),
-                        );
+                        ui.label(egui::RichText::new(&t.save_nvr_first_hint).color(TEXT_MUTED));
                     }
                 });
         });
@@ -1470,56 +1525,60 @@ impl HikViewApp {
         let Some(mut form) = self.manual_form.take() else {
             return;
         };
+        let t = self.t();
         let mut keep_open = true;
 
-        egui::Window::new(format!("Add Manual Camera ({})", form.device_name))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                egui::Grid::new("manual_cam_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("Channel ID:");
-                        ui.text_edit_singleline(&mut form.channel_id);
-                        ui.end_row();
+        egui::Window::new(format!(
+            "{} ({})",
+            t.dlg_manual_cam_prefix, form.device_name
+        ))
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            egui::Grid::new("manual_cam_grid")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(&t.label_channel_id);
+                    ui.text_edit_singleline(&mut form.channel_id);
+                    ui.end_row();
 
-                        ui.label("Name:");
-                        ui.text_edit_singleline(&mut form.name);
-                        ui.end_row();
+                    ui.label(&t.label_name);
+                    ui.text_edit_singleline(&mut form.name);
+                    ui.end_row();
 
-                        ui.label("Main Stream ID:");
-                        ui.text_edit_singleline(&mut form.main_stream_id);
-                        ui.end_row();
+                    ui.label(&t.label_main_stream_id);
+                    ui.text_edit_singleline(&mut form.main_stream_id);
+                    ui.end_row();
 
-                        ui.label("Sub Stream ID:");
-                        ui.text_edit_singleline(&mut form.sub_stream_id);
-                        ui.end_row();
-                    });
-
-                if let Some(err) = &form.local_error {
-                    ui.colored_label(STATUS_ERR, err);
-                }
-
-                ui.horizontal(|ui| {
-                    if primary_button(ui, "Save").clicked() {
-                        let main = (!form.main_stream_id.trim().is_empty())
-                            .then_some(form.main_stream_id.as_str());
-                        let sub = (!form.sub_stream_id.trim().is_empty())
-                            .then_some(form.sub_stream_id.as_str());
-                        match ManualChannelSpec::validate(&form.channel_id, &form.name, main, sub) {
-                            Ok(spec) => {
-                                self.controller.add_manual_camera(form.device_id, spec, ctx);
-                                keep_open = false;
-                            }
-                            Err(e) => form.local_error = Some(e.to_string()),
-                        }
-                    }
-                    if ui.button("Cancel").clicked() {
-                        keep_open = false;
-                    }
+                    ui.label(&t.label_sub_stream_id);
+                    ui.text_edit_singleline(&mut form.sub_stream_id);
+                    ui.end_row();
                 });
+
+            if let Some(err) = &form.local_error {
+                ui.colored_label(STATUS_ERR, err);
+            }
+
+            ui.horizontal(|ui| {
+                if primary_button(ui, &t.btn_save).clicked() {
+                    let main = (!form.main_stream_id.trim().is_empty())
+                        .then_some(form.main_stream_id.as_str());
+                    let sub = (!form.sub_stream_id.trim().is_empty())
+                        .then_some(form.sub_stream_id.as_str());
+                    match ManualChannelSpec::validate(&form.channel_id, &form.name, main, sub) {
+                        Ok(spec) => {
+                            self.controller.add_manual_camera(form.device_id, spec, ctx);
+                            keep_open = false;
+                        }
+                        Err(e) => form.local_error = Some(e.to_string()),
+                    }
+                }
+                if ui.button(&t.btn_cancel).clicked() {
+                    keep_open = false;
+                }
             });
+        });
 
         if keep_open {
             self.manual_form = Some(form);
@@ -1530,21 +1589,22 @@ impl HikViewApp {
         let Some((cam_id, orig_name, mut alias_buf)) = self.alias_form.take() else {
             return;
         };
+        let t = self.t();
         let mut keep_open = true;
 
-        egui::Window::new(format!("Set Camera Alias ({orig_name})"))
+        egui::Window::new(format!("{} ({orig_name})", t.dlg_alias_prefix))
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label("Custom alias (leave empty to use discovery name):");
+                ui.label(&t.label_alias_hint);
                 ui.text_edit_singleline(&mut alias_buf);
                 ui.horizontal(|ui| {
-                    if primary_button(ui, "Save").clicked() {
+                    if primary_button(ui, &t.btn_save).clicked() {
                         let next = (!alias_buf.trim().is_empty()).then_some(alias_buf.clone());
                         self.controller.set_camera_alias(cam_id, next, ctx);
                         keep_open = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(&t.btn_cancel).clicked() {
                         keep_open = false;
                     }
                 });
@@ -1559,9 +1619,18 @@ impl HikViewApp {
         let Some((mut max_streams, mut transport)) = self.settings_form.take() else {
             return;
         };
+        let t = self.t();
+        let current_lang = self.controller.settings.ui_language.clone();
+        let lang_dir_display = self.i18n.dir().display().to_string();
+        let lang_choices: Vec<(String, String)> = self
+            .i18n
+            .packs()
+            .iter()
+            .map(|p| (p.code.clone(), p.texts.language_name.clone()))
+            .collect();
         let mut keep_open = true;
 
-        egui::Window::new("Settings & Maintenance")
+        egui::Window::new(&t.dlg_settings_title)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
@@ -1569,13 +1638,38 @@ impl HikViewApp {
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label("Max active streams:");
+                        ui.label(&t.label_language);
+                        ui.horizontal_wrapped(|ui| {
+                            for (code, full_name) in &lang_choices {
+                                if ui
+                                    .selectable_label(current_lang == *code, full_name)
+                                    .clicked()
+                                {
+                                    self.controller.set_ui_language(code.clone(), ctx);
+                                    self.apply_language_fonts(ctx);
+                                }
+                            }
+                            if ui.button(&t.btn_reload_langs).clicked() {
+                                self.i18n.reload();
+                                self.apply_language_fonts(ctx);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("");
+                        ui.vertical(|ui| {
+                            ui.small(&t.hint_language_dir);
+                            ui.small(lang_dir_display);
+                        });
+                        ui.end_row();
+
+                        ui.label(&t.label_max_streams);
                         ui.add(egui::DragValue::new(&mut max_streams).range(1..=64));
                         ui.end_row();
 
-                        ui.label("RTSP transport:");
+                        ui.label(&t.label_rtsp_transport);
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut transport, RtspTransport::Tcp, "TCP (Default)");
+                            ui.radio_value(&mut transport, RtspTransport::Tcp, &t.tcp_default);
                             ui.radio_value(&mut transport, RtspTransport::Udp, "UDP");
                         });
                         ui.end_row();
@@ -1583,14 +1677,14 @@ impl HikViewApp {
 
                 ui.separator();
                 ui.label(
-                    egui::RichText::new("SECURITY (MASTER PASSWORD)")
+                    egui::RichText::new(&t.sec_security)
                         .size(11.5)
                         .strong()
                         .color(TEXT_MUTED),
                 );
                 let mode_text = match self.controller.crypto_mode {
-                    CryptoMode::Automatic => "Current mode: Automatic (master.key)",
-                    CryptoMode::Secure => "Current mode: Secure (Master Password + Argon2id)",
+                    CryptoMode::Automatic => &t.mode_auto_desc,
+                    CryptoMode::Secure => &t.mode_secure_desc,
                 };
                 ui.label(mode_text);
 
@@ -1600,7 +1694,7 @@ impl HikViewApp {
                         .spacing([12.0, 6.0])
                         .show(ui, |ui| {
                             if self.controller.crypto_mode == CryptoMode::Secure {
-                                ui.label("Current Password:");
+                                ui.label(&t.label_current_pw);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.security_cur_pw)
                                         .password(true),
@@ -1608,14 +1702,14 @@ impl HikViewApp {
                                 ui.end_row();
                             }
 
-                            ui.label("New Password:");
+                            ui.label(&t.label_new_pw);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.security_new_pw)
                                     .password(true),
                             );
                             ui.end_row();
 
-                            ui.label("Confirm Password:");
+                            ui.label(&t.label_confirm_pw);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.security_confirm_pw)
                                     .password(true),
@@ -1629,30 +1723,28 @@ impl HikViewApp {
 
                     ui.horizontal_wrapped(|ui| {
                         if self.controller.crypto_mode == CryptoMode::Automatic {
-                            if primary_button(ui, "Set Master Password").clicked() {
+                            if primary_button(ui, &t.btn_set_master_pw).clicked() {
                                 if self.security_new_pw != self.security_confirm_pw {
                                     self.security_feedback =
-                                        Some((true, "Passwords do not match".to_string()));
+                                        Some((true, t.err_pw_mismatch.to_string()));
                                 } else {
                                     let pw = SecretString::from(self.security_new_pw.clone());
                                     match self.controller.enable_secure_mode(pw) {
                                         Ok(()) => {
                                             self.security_new_pw.clear();
                                             self.security_confirm_pw.clear();
-                                            self.security_feedback = Some((
-                                                false,
-                                                "Master Password enabled (Secure Mode)".to_string(),
-                                            ));
+                                            self.security_feedback =
+                                                Some((false, t.msg_master_enabled.to_string()));
                                         }
                                         Err(e) => self.security_feedback = Some((true, e)),
                                     }
                                 }
                             }
                         } else {
-                            if primary_button(ui, "Change Master Password").clicked() {
+                            if primary_button(ui, &t.btn_change_master_pw).clicked() {
                                 if self.security_new_pw != self.security_confirm_pw {
                                     self.security_feedback =
-                                        Some((true, "New passwords do not match".to_string()));
+                                        Some((true, t.err_new_pw_mismatch.to_string()));
                                 } else {
                                     let cur = SecretString::from(self.security_cur_pw.clone());
                                     let next = SecretString::from(self.security_new_pw.clone());
@@ -1661,26 +1753,22 @@ impl HikViewApp {
                                             self.security_cur_pw.clear();
                                             self.security_new_pw.clear();
                                             self.security_confirm_pw.clear();
-                                            self.security_feedback = Some((
-                                                false,
-                                                "Master Password updated".to_string(),
-                                            ));
+                                            self.security_feedback =
+                                                Some((false, t.msg_master_updated.to_string()));
                                         }
                                         Err(e) => self.security_feedback = Some((true, e)),
                                     }
                                 }
                             }
-                            if ui.button("Switch to Automatic Mode").clicked() {
+                            if ui.button(&t.btn_switch_auto_mode).clicked() {
                                 let cur = SecretString::from(self.security_cur_pw.clone());
                                 match self.controller.disable_secure_mode(cur) {
                                     Ok(()) => {
                                         self.security_cur_pw.clear();
                                         self.security_new_pw.clear();
                                         self.security_confirm_pw.clear();
-                                        self.security_feedback = Some((
-                                            false,
-                                            "Switched to Automatic Mode (master.key)".to_string(),
-                                        ));
+                                        self.security_feedback =
+                                            Some((false, t.msg_switched_auto.to_string()));
                                     }
                                     Err(e) => self.security_feedback = Some((true, e)),
                                 }
@@ -1688,31 +1776,32 @@ impl HikViewApp {
                         }
                     });
                 } else {
-                    ui.small("Unlock HikView first to change Master Password settings.");
+                    ui.small(&t.hint_unlock_first);
                 }
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Backup SQLite DB").clicked() {
+                    if ui.button(&t.btn_backup_sqlite).clicked() {
                         self.controller.backup_database_now();
                     }
-                    if ui.button("Export Config JSON (No Secrets)").clicked() {
+                    if ui.button(&t.btn_export_json).clicked() {
                         self.controller.export_config_json_now();
                     }
                 });
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if primary_button(ui, "Save Settings").clicked() {
+                    if primary_button(ui, &t.btn_save_settings).clicked() {
                         let new_settings = AppSettings {
                             startup_view_id: self.controller.settings.startup_view_id,
                             max_active_streams: max_streams,
                             rtsp_transport: transport,
+                            ui_language: self.controller.settings.ui_language.clone(),
                         };
                         self.controller.save_app_settings(new_settings, ctx);
                         keep_open = false;
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.button(&t.btn_close).clicked() {
                         keep_open = false;
                     }
                 });
@@ -1727,33 +1816,28 @@ impl HikViewApp {
         let Some(pending) = self.controller.pending_delete.clone() else {
             return;
         };
+        let t = self.t();
 
-        egui::Window::new("Confirm Delete NVR")
+        egui::Window::new(&t.dlg_del_nvr_title)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "Delete NVR '{}' and its stored credentials/cameras?",
-                    pending.device_name
-                ));
+                ui.label(t.format_delete_nvr_confirm(&pending.device_name));
                 if pending.affected_views.is_empty() {
-                    ui.label("No Saved Views reference this NVR.");
+                    ui.label(&t.dlg_del_nvr_no_views);
                 } else {
-                    ui.colored_label(
-                        STATUS_WARN,
-                        "The following Saved Views have slots that will be cleared:",
-                    );
+                    ui.colored_label(STATUS_WARN, &t.dlg_del_nvr_affected);
                     for (_, view_name) in &pending.affected_views {
                         ui.label(format!("  • {view_name}"));
                     }
                 }
 
                 ui.horizontal(|ui| {
-                    if primary_button(ui, "Confirm Delete").clicked() {
+                    if primary_button(ui, &t.btn_confirm_delete).clicked() {
                         self.controller
                             .confirm_delete_device(pending.device_id, ctx);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(&t.btn_cancel).clicked() {
                         self.controller.pending_delete = None;
                     }
                 });
@@ -1770,6 +1854,7 @@ impl HikViewApp {
         devices: &HashMap<Uuid, Device>,
         cameras: &HashMap<Uuid, Camera>,
     ) {
+        let t = self.t();
         let cam = cameras.get(&cam_id);
         let dev = cam.and_then(|c| devices.get(&c.device_id));
         let pw = if self.playback.has_due_seek() {
@@ -1780,13 +1865,13 @@ impl HikViewApp {
         let window = LocalDayWindow::from_date_and_tz(self.playback_date, &Local);
 
         ui.horizontal(|ui| {
-            if ui.button("← Back to Live").clicked() {
+            if ui.button(&t.btn_back_to_live).clicked() {
                 self.exit_playback();
                 return;
             }
             let title = cam
                 .map(|c| format!("CH {} · {}", c.channel_id, c.display_name()))
-                .unwrap_or_else(|| "Playback".to_string());
+                .unwrap_or_else(|| t.playback_fallback_title.to_string());
             ui.label(egui::RichText::new(title).size(15.0).strong());
             ui.separator();
 
@@ -1805,18 +1890,18 @@ impl HikViewApp {
                 self.playback_date = next;
                 self.enter_playback(cam_id, devices, cameras, ctx, false);
             }
-            if ui.button("Today").clicked() {
+            if ui.button(&t.btn_today).clicked() {
                 self.playback_date = Local::now().date_naive();
                 self.enter_playback(cam_id, devices, cameras, ctx, false);
             }
-            if ui.button("Refresh").clicked() {
+            if ui.button(&t.btn_refresh).clicked() {
                 self.enter_playback(cam_id, devices, cameras, ctx, true);
             }
             ui.separator();
-            if primary_button(ui, "Play / Pause").clicked() {
+            if primary_button(ui, &t.btn_play_pause).clicked() {
                 self.playback.toggle_pause();
             }
-            if ui.button("Stop").clicked() {
+            if ui.button(&t.btn_stop).clicked() {
                 self.playback.stop();
             }
 
@@ -1838,7 +1923,7 @@ impl HikViewApp {
             let now_inst = Instant::now();
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new("Calendar:")
+                    egui::RichText::new(&t.label_calendar)
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
@@ -1985,7 +2070,8 @@ impl eframe::App for HikViewApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !self.theme_applied {
-            theme::apply_surveillance_theme(&ctx);
+            let preferred = self.t().preferred_fonts();
+            theme::apply_surveillance_theme(&ctx, &preferred);
             if let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO_PNG) {
                 let img = egui::ColorImage::from_rgba_unmultiplied(
                     [icon.width as usize, icon.height as usize],
@@ -2000,16 +2086,12 @@ impl eframe::App for HikViewApp {
         self.controller.poll_events();
 
         if let Some(key_err) = self.controller.key_error.clone() {
+            let t = self.t();
             egui::Panel::top("key_recovery_banner").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    status_pill(ui, "KEY RECOVERY", STATUS_ERR);
+                    status_pill(ui, &t.key_recovery_badge, STATUS_ERR);
                     ui.colored_label(STATUS_ERR, key_err);
-                    if primary_button(
-                        ui,
-                        "Reset Stored Passwords & Generate New master.key (Preserves Views)",
-                    )
-                    .clicked()
-                    {
+                    if primary_button(ui, &t.btn_reset_master_key).clicked() {
                         self.controller.explicit_reset_credentials(&ctx);
                     }
                 });
@@ -2107,11 +2189,12 @@ impl eframe::App for HikViewApp {
 
 impl HikViewApp {
     fn render_about_page(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
         ui.horizontal(|ui| {
-            if ui.button("← Back").clicked() {
+            if ui.button(&t.btn_back).clicked() {
                 self.show_about = false;
             }
-            ui.label(egui::RichText::new("About HikView").size(16.0).strong());
+            ui.label(egui::RichText::new(&t.about_title).size(16.0).strong());
         });
         ui.add_space(12.0);
 
@@ -2140,12 +2223,7 @@ impl HikViewApp {
                             status_pill(ui, &format!("v{APP_VERSION}"), ACCENT_BLUE);
                             status_pill(ui, &format!("Build #{BUILD_NUMBER}"), STATUS_OK);
                         });
-                        ui.label(
-                            egui::RichText::new(
-                                "Lightweight Multi-NVR Live & Playback Desktop Viewer for Hikvision devices",
-                            )
-                            .color(TEXT_MUTED),
-                        );
+                        ui.label(egui::RichText::new(&t.about_subtitle).color(TEXT_MUTED));
                     });
                 });
                 ui.add_space(16.0);
@@ -2153,7 +2231,7 @@ impl HikViewApp {
                 ui.add_space(12.0);
 
                 ui.label(
-                    egui::RichText::new("AUTHOR & PROJECT")
+                    egui::RichText::new(&t.sec_author_project)
                         .size(11.5)
                         .strong()
                         .color(TEXT_MUTED),
@@ -2164,34 +2242,34 @@ impl HikViewApp {
                     .num_columns(2)
                     .spacing([18.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("Tác giả / Author:").color(TEXT_MUTED));
+                        ui.label(egui::RichText::new(&t.label_author).color(TEXT_MUTED));
                         ui.label(egui::RichText::new("Nguyễn Ngọc Tú").strong());
                         ui.end_row();
 
-                        ui.label(egui::RichText::new("Email:").color(TEXT_MUTED));
+                        ui.label(egui::RichText::new(&t.label_email).color(TEXT_MUTED));
                         ui.hyperlink_to("ngoctuct@gmail.com", "mailto:ngoctuct@gmail.com");
                         ui.end_row();
 
-                        ui.label(egui::RichText::new("GitHub Profile:").color(TEXT_MUTED));
+                        ui.label(egui::RichText::new(&t.label_github).color(TEXT_MUTED));
                         ui.hyperlink_to("https://github.com/nntu/", "https://github.com/nntu/");
                         ui.end_row();
 
-                        ui.label(egui::RichText::new("Repository:").color(TEXT_MUTED));
+                        ui.label(egui::RichText::new(&t.label_repo).color(TEXT_MUTED));
                         ui.hyperlink_to(
                             "https://github.com/nntu/HIKView",
                             "https://github.com/nntu/HIKView",
                         );
                         ui.end_row();
 
-                        ui.label(egui::RichText::new("Build Version:").color(TEXT_MUTED));
-                        ui.label(format!("{APP_VERSION} (build #{BUILD_NUMBER})"));
+                        ui.label(egui::RichText::new(&t.label_build_version).color(TEXT_MUTED));
+                        ui.label(format!("v{APP_VERSION} (Build #{BUILD_NUMBER})"));
                         ui.end_row();
 
-                        ui.label(egui::RichText::new("License:").color(TEXT_MUTED));
+                        ui.label(egui::RichText::new(&t.label_license).color(TEXT_MUTED));
                         ui.label("MIT OR Apache-2.0 (libmpv loaded dynamically)");
                         ui.end_row();
 
-                        ui.label(egui::RichText::new("Tech Stack:").color(TEXT_MUTED));
+                        ui.label(egui::RichText::new(&t.label_tech_stack).color(TEXT_MUTED));
                         ui.label("Rust · eframe/egui (glow) · libmpv · SQLite (WAL) · AES-256-GCM");
                         ui.end_row();
                     });
@@ -2199,6 +2277,7 @@ impl HikViewApp {
     }
 
     fn render_lock_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let t = self.t();
         ui.add_space(32.0);
         egui::Frame::NONE
             .fill(BG_SURFACE)
@@ -2216,23 +2295,21 @@ impl HikViewApp {
                     }
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new("HikView Locked (Secure Mode)")
+                            egui::RichText::new(&t.lock_title)
                                 .size(18.0)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
                         ui.label(
-                            egui::RichText::new(
-                                "Enter your Master Password to unlock stored NVR credentials.",
-                            )
-                            .size(12.0)
-                            .color(TEXT_MUTED),
+                            egui::RichText::new(&t.lock_subtitle)
+                                .size(12.0)
+                                .color(TEXT_MUTED),
                         );
                     });
                 });
 
                 ui.add_space(14.0);
-                ui.label("Master Password:");
+                ui.label(&t.label_master_pw);
                 let pw_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.unlock_password_input)
                         .password(true)
@@ -2248,7 +2325,7 @@ impl HikViewApp {
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if primary_button(ui, "Unlock").clicked() || enter_pressed {
+                    if primary_button(ui, &t.btn_unlock).clicked() || enter_pressed {
                         let pw = SecretString::from(self.unlock_password_input.clone());
                         match self.controller.unlock_with_master_password(pw) {
                             Ok(()) => {
@@ -2262,7 +2339,7 @@ impl HikViewApp {
                         }
                     }
 
-                    if ui.button("Forgot Master Password?").clicked() {
+                    if ui.button(&t.btn_forgot_master_pw).clicked() {
                         self.confirm_forgot_master = !self.confirm_forgot_master;
                     }
                 });
@@ -2275,30 +2352,18 @@ impl HikViewApp {
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
-                            ui.colored_label(
-                                STATUS_WARN,
-                                "Forgot Master Password Recovery",
-                            );
-                            ui.label(
-                                "Because encryption is zero-knowledge (Argon2id + AES-256-GCM), a lost Master Password cannot be recovered.",
-                            );
-                            ui.label(
-                                "Confirming reset will clear saved NVR passwords and switch to Automatic Mode, while preserving all NVRs, Camera Registry, and Saved Views.",
-                            );
+                            ui.colored_label(STATUS_WARN, &t.forgot_title);
+                            ui.label(&t.forgot_desc_1);
+                            ui.label(&t.forgot_desc_2);
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                if primary_button(
-                                    ui,
-                                    "Reset Passwords & Unlock (Preserves Views)",
-                                )
-                                .clicked()
-                                {
+                                if primary_button(ui, &t.btn_reset_master_key).clicked() {
                                     self.controller.explicit_reset_credentials(ctx);
                                     self.unlock_password_input.clear();
                                     self.unlock_error = None;
                                     self.confirm_forgot_master = false;
                                 }
-                                if ui.button("Cancel").clicked() {
+                                if ui.button(&t.btn_cancel).clicked() {
                                     self.confirm_forgot_master = false;
                                 }
                             });

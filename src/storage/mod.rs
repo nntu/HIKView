@@ -16,6 +16,7 @@ use crate::security::crypto::{CryptoError, DataEncryptionKey};
 use crate::security::key_manager::KeyManagerError;
 
 pub const MIGRATION_0001: &str = include_str!("../../migrations/0001_initial.sql");
+pub const MIGRATION_0002: &str = include_str!("../../migrations/0002_ui_language.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -47,7 +48,7 @@ pub enum StorageError {
     WorkerClosed,
 }
 
-const LATEST_SCHEMA_VERSION: i64 = 1;
+const LATEST_SCHEMA_VERSION: i64 = 2;
 
 /// Opens a local SQLite database, enforces required PRAGMAs, and applies pending migrations.
 pub fn open_and_migrate(path: &Path) -> Result<Connection, StorageError> {
@@ -130,6 +131,16 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
             [1_i64],
+        )?;
+        tx.commit()?;
+    }
+
+    if current_version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_0002)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
+            [2_i64],
         )?;
         tx.commit()?;
     }
@@ -248,7 +259,7 @@ mod tests {
                 r.get(0)
             })
             .expect("read schema version");
-        assert_eq!(version, 1);
+        assert_eq!(version, LATEST_SCHEMA_VERSION);
 
         let bad_layout = conn.execute(
             "INSERT INTO views (id, name, layout, sort_order, created_at, updated_at)
@@ -279,7 +290,7 @@ mod tests {
             err,
             StorageError::SchemaTooNew {
                 found: 99,
-                supported: 1
+                supported: LATEST_SCHEMA_VERSION
             }
         ));
     }

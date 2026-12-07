@@ -13,7 +13,13 @@ fn main() {
         .unwrap_or(1);
 
     let pkg_version = env!("CARGO_PKG_VERSION");
-    let full_version = format!("{pkg_version}+build.{build_num}");
+    let mut parts = pkg_version
+        .split('.')
+        .map(|s| s.parse::<u64>().unwrap_or(0));
+    let ver_major = parts.next().unwrap_or(0);
+    let ver_minor = parts.next().unwrap_or(0);
+    let ver_patch = parts.next().unwrap_or(0);
+    let full_version = format!("{pkg_version}.{build_num}");
 
     println!("cargo:rustc-env=HIKVIEW_BUILD_NUMBER={build_num}");
     println!("cargo:rustc-env=HIKVIEW_FULL_VERSION={full_version}");
@@ -27,9 +33,19 @@ fn main() {
         && let Ok(out_dir) = std::env::var("OUT_DIR")
     {
         let res_path = Path::new(&out_dir).join("hikview.res");
+        let d_major = format!("/DVER_MAJOR={ver_major}");
+        let d_minor = format!("/DVER_MINOR={ver_minor}");
+        let d_patch = format!("/DVER_PATCH={ver_patch}");
+        let d_build = format!("/DVER_BUILD={build_num}");
+        let d_str = format!("/DVER_STR=\"{full_version}\"");
         let status = Command::new(rc_exe)
             .args([
                 "/nologo",
+                &d_major,
+                &d_minor,
+                &d_patch,
+                &d_build,
+                &d_str,
                 "/fo",
                 &res_path.to_string_lossy(),
                 "assets/hikview.rc",

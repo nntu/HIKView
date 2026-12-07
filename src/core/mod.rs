@@ -363,11 +363,19 @@ impl View {
     }
 }
 
+pub const DEFAULT_UI_LANGUAGE: &str = "vi";
+
+fn default_ui_language() -> String {
+    DEFAULT_UI_LANGUAGE.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub startup_view_id: Option<Uuid>,
     pub max_active_streams: usize,
     pub rtsp_transport: RtspTransport,
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
 }
 
 impl Default for AppSettings {
@@ -376,6 +384,7 @@ impl Default for AppSettings {
             startup_view_id: None,
             max_active_streams: 16,
             rtsp_transport: RtspTransport::Tcp,
+            ui_language: default_ui_language(),
         }
     }
 }

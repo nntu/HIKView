@@ -144,7 +144,11 @@ fn init_logging() -> Option<PathBuf> {
 
 fn main() -> eframe::Result<()> {
     let ini_path = init_logging();
-    tracing::info!(config_ini = ?ini_path, "HikView starting");
+    tracing::info!(
+        version = env!("HIKVIEW_FULL_VERSION"),
+        config_ini = ?ini_path,
+        "HikView starting"
+    );
 
     if let Err(err) = MpvLibrary::load() {
         tracing::warn!("libmpv not found at startup (video playback unavailable): {err}");
@@ -172,8 +176,9 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let app_title = format!("HikView v{}", env!("HIKVIEW_FULL_VERSION"));
     eframe::run_native(
-        "HikView",
+        &app_title,
         options,
         Box::new(|_cc| Ok(Box::new(HikViewApp::new(controller)))),
     )

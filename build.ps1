@@ -283,7 +283,7 @@ try {
     }
     $nextBuild = $currentBuild + 1
     Set-Content -LiteralPath $buildNumPath -Value "$nextBuild" -NoNewline -Encoding ascii
-    Write-Step "Build version: 0.1.0+build.$nextBuild"
+    Write-Step "Build version: 0.1.0.$nextBuild"
 
     if ($Check) {
         Write-Step "Checking formatting (cargo fmt)"
@@ -338,6 +338,13 @@ try {
         Copy-Item -LiteralPath $configIniPath -Destination (Join-Path $outDir "config.ini") -Force
     }
 
+    $langSrcDir = Join-Path $repoRoot "language"
+    if ((Test-Path -LiteralPath $langSrcDir -PathType Container) -and (Test-Path -LiteralPath $outDir -PathType Container)) {
+        $outLangDir = Join-Path $outDir "language"
+        New-Item -ItemType Directory -Path $outLangDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $langSrcDir "*.json") -Destination $outLangDir -Force -ErrorAction SilentlyContinue
+    }
+
     if ($Package) {
         $stageDir = if ([string]::IsNullOrWhiteSpace($DistDir)) {
             Join-Path $repoRoot "dist\windows-x64"
@@ -380,6 +387,12 @@ try {
 
         if (Test-Path -LiteralPath $configIniPath -PathType Leaf) {
             Copy-Item -LiteralPath $configIniPath -Destination (Join-Path $stageDir "config.ini") -Force
+        }
+
+        if (Test-Path -LiteralPath $langSrcDir -PathType Container) {
+            $stageLangDir = Join-Path $stageDir "language"
+            New-Item -ItemType Directory -Path $stageLangDir -Force | Out-Null
+            Copy-Item -Path (Join-Path $langSrcDir "*.json") -Destination $stageLangDir -Force -ErrorAction SilentlyContinue
         }
 
         $exampleCfg = Join-Path $repoRoot "config\example.json"

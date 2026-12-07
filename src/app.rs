@@ -240,6 +240,11 @@ impl AppController {
                 .filter(|id| views.iter().any(|v| v.id == *id));
             self.views = views;
             self.settings = settings;
+            if let Some(ini_lang) =
+                crate::core::config_ini::load_ui_language_ini(&resolve_data_dir())
+            {
+                self.settings.ui_language = ini_lang;
+            }
             self.live_dirty = self.active_view_id.is_some();
             self.rebuild_lookup_caches();
         }
@@ -502,6 +507,26 @@ impl AppController {
                     select_view_id: None,
                 });
             }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn set_ui_language(&mut self, lang: String, ctx: &egui::Context) {
+        let normalized = lang.trim().to_ascii_lowercase();
+        if normalized.is_empty() || self.settings.ui_language == normalized {
+            return;
+        }
+        self.settings.ui_language = normalized.clone();
+        if let Err(err) =
+            crate::core::config_ini::save_ui_language_ini(&resolve_data_dir(), &normalized)
+        {
+            tracing::warn!(error = %err, "Failed to persist ui language to config.ini");
+        }
+        let settings = self.settings.clone();
+        let vm = self.view_manager.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let _ = vm.save_settings(settings).await;
             ctx.request_repaint();
         });
     }

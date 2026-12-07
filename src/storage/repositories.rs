@@ -740,19 +740,20 @@ pub fn list_views(conn: &Connection) -> Result<Vec<View>, StorageError> {
 pub fn get_app_settings(conn: &Connection) -> Result<AppSettings, StorageError> {
     let row = conn
         .query_row(
-            "SELECT startup_view_id, max_active_streams, rtsp_transport FROM app_settings WHERE id = 1",
+            "SELECT startup_view_id, max_active_streams, rtsp_transport, ui_language FROM app_settings WHERE id = 1",
             [],
             |r| {
                 Ok((
                     r.get::<_, Option<String>>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             },
         )
         .optional()?;
 
-    let Some((startup_raw, max_streams, transport_raw)) = row else {
+    let Some((startup_raw, max_streams, transport_raw, lang_raw)) = row else {
         return Ok(AppSettings::default());
     };
 
@@ -761,28 +762,45 @@ pub fn get_app_settings(conn: &Connection) -> Result<AppSettings, StorageError> 
         None => None,
     };
     let rtsp_transport = RtspTransport::parse(&transport_raw).unwrap_or(RtspTransport::Tcp);
+    let ui_language = {
+        let trimmed = lang_raw.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            crate::core::DEFAULT_UI_LANGUAGE.to_string()
+        } else {
+            trimmed
+        }
+    };
 
     Ok(AppSettings {
         startup_view_id,
         max_active_streams: usize::try_from(max_streams).unwrap_or(16).max(1),
         rtsp_transport,
+        ui_language,
     })
 }
 
 pub fn save_app_settings(conn: &Connection, settings: &AppSettings) -> Result<(), StorageError> {
     let now = now_rfc3339();
+    let lang = settings.ui_language.trim().to_ascii_lowercase();
+    let lang = if lang.is_empty() {
+        crate::core::DEFAULT_UI_LANGUAGE
+    } else {
+        lang.as_str()
+    };
     conn.execute(
-        "INSERT INTO app_settings (id, startup_view_id, max_active_streams, rtsp_transport, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4)
+        "INSERT INTO app_settings (id, startup_view_id, max_active_streams, rtsp_transport, ui_language, updated_at)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
            startup_view_id = excluded.startup_view_id,
            max_active_streams = excluded.max_active_streams,
            rtsp_transport = excluded.rtsp_transport,
+           ui_language = excluded.ui_language,
            updated_at = excluded.updated_at",
         params![
             settings.startup_view_id.map(|id| id.to_string()),
             settings.max_active_streams.max(1) as i64,
             settings.rtsp_transport.as_str(),
+            lang,
             now,
         ],
     )?;

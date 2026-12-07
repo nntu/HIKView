@@ -50,7 +50,7 @@ pub fn parse_logging_ini(content: &str) -> LoggingIniConfig {
 }
 
 /// Searches for `config.ini` next to the executable, in CWD, or in `data_dir`.
-pub fn load_logging_ini(data_dir: &Path) -> Option<(PathBuf, LoggingIniConfig)> {
+fn find_config_ini_candidates(data_dir: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -59,8 +59,11 @@ pub fn load_logging_ini(data_dir: &Path) -> Option<(PathBuf, LoggingIniConfig)> 
     }
     candidates.push(PathBuf::from("config.ini"));
     candidates.push(data_dir.join("config.ini"));
+    candidates
+}
 
-    for path in candidates {
+pub fn load_logging_ini(data_dir: &Path) -> Option<(PathBuf, LoggingIniConfig)> {
+    for path in find_config_ini_candidates(data_dir) {
         if path.is_file()
             && let Ok(content) = std::fs::read_to_string(&path)
         {
@@ -68,6 +71,112 @@ pub fn load_logging_ini(data_dir: &Path) -> Option<(PathBuf, LoggingIniConfig)> 
         }
     }
     None
+}
+
+/// Parses `[ui]` `language=...` from an INI string.
+pub fn parse_ui_language_ini(content: &str) -> Option<String> {
+    let mut section = String::new();
+    for raw_line in content.lines() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        if (section.is_empty() || section == "ui" || section == "general")
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("language")
+        {
+            let cleaned = val
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+pub fn load_ui_language_ini(data_dir: &Path) -> Option<String> {
+    for path in find_config_ini_candidates(data_dir) {
+        if path.is_file()
+            && let Ok(content) = std::fs::read_to_string(&path)
+            && let Some(lang) = parse_ui_language_ini(&content)
+        {
+            return Some(lang);
+        }
+    }
+    None
+}
+
+/// Updates or inserts `[ui] language=<lang>` inside `config.ini` while preserving existing sections.
+pub fn update_ui_language_ini_content(content: &str, lang: &str) -> String {
+    let normalized = lang.trim().to_ascii_lowercase();
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    let mut section = String::new();
+    let mut ui_section_idx: Option<usize> = None;
+    let mut updated = false;
+
+    for (idx, raw) in lines.iter_mut().enumerate() {
+        let trimmed = raw.split(['#', ';']).next().unwrap_or("").trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            if section == "ui" {
+                ui_section_idx = Some(idx);
+            }
+            continue;
+        }
+        if section == "ui"
+            && let Some((key, _)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("language")
+        {
+            *raw = format!("language={normalized}");
+            updated = true;
+            break;
+        }
+    }
+
+    if !updated {
+        if let Some(sec_idx) = ui_section_idx {
+            lines.insert(sec_idx + 1, format!("language={normalized}"));
+        } else {
+            if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("[ui]".to_string());
+            lines.push(format!("language={normalized}"));
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if content.ends_with('\n') || !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+pub fn save_ui_language_ini(data_dir: &Path, lang: &str) -> Result<PathBuf, std::io::Error> {
+    let candidates = find_config_ini_candidates(data_dir);
+    let target = candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .unwrap_or_else(|| candidates[0].clone());
+
+    let existing = std::fs::read_to_string(&target).unwrap_or_default();
+    let next = update_ui_language_ini_content(&existing, lang);
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&target, next)?;
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -90,5 +199,17 @@ level = ignore_me
         assert!(cfg.debug);
         assert_eq!(cfg.level.as_deref(), Some("hikview=debug,warn"));
         assert_eq!(cfg.file.as_deref(), Some("hikview.log"));
+    }
+
+    #[test]
+    fn parses_and_updates_ui_language_while_preserving_logging() {
+        let ini = "[logging]\ndebug=false\nlevel=warn\n";
+        assert_eq!(parse_ui_language_ini(ini), None);
+        let updated = update_ui_language_ini_content(ini, "en");
+        assert_eq!(parse_ui_language_ini(&updated).as_deref(), Some("en"));
+        assert!(parse_logging_ini(&updated).level.as_deref() == Some("warn"));
+
+        let updated2 = update_ui_language_ini_content(&updated, "vi");
+        assert_eq!(parse_ui_language_ini(&updated2).as_deref(), Some("vi"));
     }
 }
