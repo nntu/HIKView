@@ -480,6 +480,23 @@ pub fn get_camera(conn: &Connection, camera_id: Uuid) -> Result<Option<Camera>, 
     .map_err(StorageError::from)
 }
 
+pub fn update_camera_alias(
+    conn: &Connection,
+    camera_id: Uuid,
+    alias: Option<&str>,
+) -> Result<(), StorageError> {
+    let clean = alias.map(str::trim).filter(|s| !s.is_empty());
+    let now = now_rfc3339();
+    let affected = conn.execute(
+        "UPDATE cameras SET alias = ?2, updated_at = ?3 WHERE id = ?1",
+        params![camera_id.to_string(), clean, now],
+    )?;
+    if affected == 0 {
+        return Err(StorageError::NotFound("camera"));
+    }
+    Ok(())
+}
+
 pub fn list_cameras_for_device(
     conn: &Connection,
     device_id: Uuid,

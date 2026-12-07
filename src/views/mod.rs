@@ -318,6 +318,16 @@ impl ViewManager {
             })
             .await?)
     }
+
+    pub async fn save_settings(&self, settings: AppSettings) -> Result<AppSettings, ViewError> {
+        Ok(self
+            .db
+            .execute(move |conn| {
+                repositories::save_app_settings(conn, &settings)?;
+                Ok(settings)
+            })
+            .await?)
+    }
 }
 
 #[cfg(test)]

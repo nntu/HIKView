@@ -6,7 +6,6 @@
 //! - Per-tile `hwdec-current` & frame update diagnostics
 //! - Clean GL render-context + mpv teardown on stop/exit
 
-use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -91,13 +90,6 @@ impl MediaPocApp {
             return;
         };
 
-        let Some(gl_ctx) = frame.gl().cloned() else {
-            self.status_line = "OpenGL (glow) context unavailable".to_string();
-            return;
-        };
-
-        let gl_ptr: *const eframe::glow::Context = Arc::as_ptr(&gl_ctx);
-
         for idx in 0..self.stream_count {
             let ch = self.channel_start + idx as u32;
             let url = self.build_rtsp_url(ch);
@@ -111,15 +103,8 @@ impl MediaPocApp {
                 }
             };
 
-            // SAFETY: Called on the active GL thread; `gl_ptr` is valid for `new_opengl` call.
-            let render_ctx = match unsafe {
-                MpvRenderContext::new_opengl(
-                    &core,
-                    glow_get_proc_address,
-                    gl_ptr.cast_mut().cast(),
-                    ctx.clone(),
-                )
-            } {
+            let render_ctx = match MpvRenderContext::new_opengl_for_frame(&core, frame, ctx.clone())
+            {
                 Ok(rc) => rc,
                 Err(e) => {
                     self.status_line = format!("Failed creating GL render context #{idx}: {e}");
@@ -271,22 +256,6 @@ impl eframe::App for MediaPocApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Explicit clean teardown on GL thread before window destruction.
         self.stop_streams();
-    }
-}
-
-unsafe extern "C" fn glow_get_proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
-    if name.is_null() {
-        return std::ptr::null_mut();
-    }
-    #[cfg(unix)]
-    {
-        // SAFETY: `name` is a NUL-terminated OpenGL symbol name from libmpv; `RTLD_DEFAULT`
-        // resolves OpenGL symbols loaded in the process on macOS/Linux.
-        unsafe { libc::dlsym(libc::RTLD_DEFAULT, name) }
-    }
-    #[cfg(not(unix))]
-    {
-        std::ptr::null_mut()
     }
 }
 

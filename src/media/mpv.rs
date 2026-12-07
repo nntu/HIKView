@@ -17,6 +17,12 @@ const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_INT64: c_int = 4;
 
+const MPV_EVENT_NONE: c_int = 0;
+const MPV_EVENT_END_FILE: c_int = 7;
+
+const MPV_END_FILE_REASON_EOF: c_int = 0;
+const MPV_END_FILE_REASON_ERROR: c_int = 4;
+
 const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
 const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
@@ -55,6 +61,30 @@ struct MpvOpenGlFbo {
     internal_format: c_int,
 }
 
+#[repr(C)]
+struct MpvEvent {
+    event_id: c_int,
+    error: c_int,
+    reply_userdata: u64,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct MpvEventEndFile {
+    reason: c_int,
+    error: c_int,
+    playlist_entry_id: i64,
+    playlist_insert_id: i64,
+    playlist_insert_num_entries: c_int,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MpvEndFileEvent {
+    Eof,
+    Error(String),
+    Other(c_int),
+}
+
 type FnMpvCreate = unsafe extern "C" fn() -> *mut MpvHandle;
 type FnMpvInitialize = unsafe extern "C" fn(ctx: *mut MpvHandle) -> c_int;
 type FnMpvTerminateDestroy = unsafe extern "C" fn(ctx: *mut MpvHandle);
@@ -69,6 +99,7 @@ type FnMpvGetProperty = unsafe extern "C" fn(
 type FnMpvCommand = unsafe extern "C" fn(ctx: *mut MpvHandle, args: *mut *const c_char) -> c_int;
 type FnMpvFree = unsafe extern "C" fn(data: *mut c_void);
 type FnMpvErrorString = unsafe extern "C" fn(error: c_int) -> *const c_char;
+type FnMpvWaitEvent = unsafe extern "C" fn(ctx: *mut MpvHandle, timeout: c_double) -> *mut MpvEvent;
 
 type FnMpvRenderContextCreate = unsafe extern "C" fn(
     res: *mut *mut MpvRenderContextRaw,
@@ -116,6 +147,7 @@ pub struct MpvLibrary {
     mpv_command: FnMpvCommand,
     mpv_free: FnMpvFree,
     mpv_error_string: FnMpvErrorString,
+    mpv_wait_event: FnMpvWaitEvent,
     mpv_render_context_create: FnMpvRenderContextCreate,
     mpv_render_context_set_update_callback: FnMpvRenderContextSetUpdateCallback,
     mpv_render_context_render: FnMpvRenderContextRender,
@@ -176,6 +208,7 @@ impl MpvLibrary {
                 mpv_command: sym(&lib, b"mpv_command\0")?,
                 mpv_free: sym(&lib, b"mpv_free\0")?,
                 mpv_error_string: sym(&lib, b"mpv_error_string\0")?,
+                mpv_wait_event: sym(&lib, b"mpv_wait_event\0")?,
                 mpv_render_context_create: sym(&lib, b"mpv_render_context_create\0")?,
                 mpv_render_context_set_update_callback: sym(
                     &lib,
@@ -331,6 +364,36 @@ impl MpvCore {
 
     pub fn lib(&self) -> &Arc<MpvLibrary> {
         &self.lib
+    }
+
+    /// Drains pending `libmpv` events non-blockingly and returns the latest `END_FILE` if any.
+    pub fn poll_end_file(&self) -> Option<MpvEndFileEvent> {
+        let mut last_end: Option<MpvEndFileEvent> = None;
+        for _ in 0..64 {
+            // SAFETY: `self.handle` is initialized; `timeout = 0.0` is non-blocking.
+            let ev_ptr = unsafe { (self.lib.mpv_wait_event)(self.handle.as_ptr(), 0.0) };
+            if ev_ptr.is_null() {
+                break;
+            }
+            // SAFETY: `ev_ptr` is valid until the next `mpv_wait_event` call.
+            let ev = unsafe { &*ev_ptr };
+            if ev.event_id == MPV_EVENT_NONE {
+                break;
+            }
+            if ev.event_id == MPV_EVENT_END_FILE && !ev.data.is_null() {
+                // SAFETY: Per `mpv/client.h`, `MPV_EVENT_END_FILE.data` points to `mpv_event_end_file`.
+                let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
+                last_end = Some(match end.reason {
+                    MPV_END_FILE_REASON_EOF => MpvEndFileEvent::Eof,
+                    MPV_END_FILE_REASON_ERROR => {
+                        let detail = self.lib.err(end.error).to_string();
+                        MpvEndFileEvent::Error(detail)
+                    }
+                    other => MpvEndFileEvent::Other(other),
+                });
+            }
+        }
+        last_end
     }
 }
 
@@ -536,12 +599,39 @@ unsafe extern "C" fn gl_proc_address_resolver(
     if name.is_null() {
         return std::ptr::null_mut();
     }
+    #[cfg(windows)]
+    {
+        #[link(name = "opengl32")]
+        unsafe extern "system" {
+            fn wglGetProcAddress(lpsz_proc: *const c_char) -> *mut c_void;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleA(lp_module_name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+        }
+
+        // SAFETY: `name` is a NUL-terminated OpenGL function name from libmpv.
+        unsafe {
+            let p = wglGetProcAddress(name);
+            let p_val = p as usize;
+            // Per MSDN, wglGetProcAddress returns 0, 1, 2, 3, or -1 on failure; fall back to opengl32.dll.
+            if p_val != 0 && p_val != 1 && p_val != 2 && p_val != 3 && p_val != usize::MAX {
+                return p;
+            }
+            let hmod = GetModuleHandleA(c"opengl32.dll".as_ptr());
+            if !hmod.is_null() {
+                return GetProcAddress(hmod, name);
+            }
+            std::ptr::null_mut()
+        }
+    }
     #[cfg(unix)]
     {
         // SAFETY: `name` is a NUL-terminated OpenGL symbol name from libmpv.
         unsafe { libc::dlsym(libc::RTLD_DEFAULT, name) }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(windows, unix)))]
     {
         std::ptr::null_mut()
     }

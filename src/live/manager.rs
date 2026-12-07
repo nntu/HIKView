@@ -14,7 +14,7 @@ use crate::core::{
 };
 use crate::live::reconnect::{StreamHealthTracker, StreamLifecycleState};
 use crate::live::registry::{StreamKey, reconcile_desired_streams};
-use crate::media::mpv::{MpvCore, MpvLibrary, MpvRenderContext};
+use crate::media::mpv::{MpvCore, MpvEndFileEvent, MpvLibrary, MpvRenderContext};
 use crate::media::renderer::GlVideoTile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,12 +269,35 @@ impl LiveManager {
         })
     }
 
-    /// Renders updated frames into FBOs and updates monotonic stale detection.
-    pub fn tick_and_render(&mut self, frame: &mut eframe::Frame, tile_w: i32, tile_h: i32) {
+    /// Renders updated frames into FBOs, polls mpv end/error events, and returns keys due for reconnect.
+    pub fn tick_and_render(
+        &mut self,
+        frame: &mut eframe::Frame,
+        tile_w: i32,
+        tile_h: i32,
+    ) -> Vec<StreamKey> {
         let now_ms = self.now_ms();
         let now_inst = Instant::now();
+        let mut due_reconnect = Vec::new();
 
-        for session in self.sessions.values_mut() {
+        for (key, session) in &mut self.sessions {
+            if let Some(end_ev) = session.core.poll_end_file() {
+                let reason = match end_ev {
+                    MpvEndFileEvent::Eof => "stream ended".to_string(),
+                    MpvEndFileEvent::Error(e) => format!("mpv error: {e}"),
+                    MpvEndFileEvent::Other(code) => format!("stream stopped (code {code})"),
+                };
+                if let Some(delay) = session.health.on_error(
+                    session.health.generation,
+                    false,
+                    format!("{reason} ({})", session.redacted_url),
+                    now_ms,
+                    0.15,
+                ) {
+                    session.next_retry_at = Some(now_inst + delay);
+                }
+            }
+
             let _ = session
                 .tile
                 .ensure_size(frame, tile_w.max(64), tile_h.max(64));
@@ -310,8 +333,16 @@ impl LiveManager {
                 session.next_retry_at = None;
                 let _ = session.rtsp_transport;
                 let _ = session.health.begin_connect();
+                due_reconnect.push(key.clone());
             }
         }
+
+        for key in &due_reconnect {
+            if let Some(old) = self.sessions.remove(key) {
+                let _ = old.core.stop();
+            }
+        }
+        due_reconnect
     }
 
     pub fn stop_all(&mut self) {

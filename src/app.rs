@@ -11,6 +11,10 @@ use secrecy::SecretString;
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
+use crate::core::export::{
+    CONFIG_EXPORT_FORMAT_VERSION, ConfigExport, ExportedCamera, ExportedDevice, ExportedSlot,
+    ExportedView,
+};
 use crate::core::{
     AppSettings, Camera, Device, DeviceReachability, DeviceUpsert, HttpScheme, View,
 };
@@ -24,7 +28,7 @@ use crate::security::crypto::DataEncryptionKey;
 use crate::security::key_manager::{
     KeyManagerError, load_or_create_automatic_key, reset_automatic_key_explicit,
 };
-use crate::storage::{DbWorker, open_and_migrate, repositories};
+use crate::storage::{DbWorker, backup_database, open_and_migrate, repositories};
 use crate::views::{ViewDraft, ViewManager};
 
 pub enum AppEvent {
@@ -410,6 +414,144 @@ impl AppController {
                     self.last_error = Some(err);
                 }
             }
+        }
+    }
+
+    pub fn set_camera_alias(&self, camera_id: Uuid, alias: Option<String>, ctx: &egui::Context) {
+        let Some(mgr) = self.manager.clone() else {
+            return;
+        };
+        let reach = self.reachability.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            match mgr.set_camera_alias(camera_id, alias).await {
+                Ok(()) => {
+                    let _ = tx.send(AppEvent::StatusMessage("Updated camera alias".to_string()));
+                    if let Ok(tree) = mgr.load_offline_tree(&reach).await {
+                        let _ = tx.send(AppEvent::TreeLoaded(tree));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(format!("Alias update failed: {e}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn save_app_settings(&mut self, settings: AppSettings, ctx: &egui::Context) {
+        let vm = self.view_manager.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.settings = settings.clone();
+        self.live_dirty = true;
+        self.runtime.spawn(async move {
+            let _ = vm.save_settings(settings.clone()).await;
+            if let Ok(views) = vm.list_views().await {
+                let _ = tx.send(AppEvent::ViewsLoaded {
+                    views,
+                    settings,
+                    select_view_id: None,
+                });
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn backup_database_now(&mut self) {
+        let stamp = Local::now().format("%Y%m%d-%H%M%S");
+        let dest = resolve_data_dir()
+            .join("backups")
+            .join(format!("hikview-{stamp}.db"));
+        let dest_clone = dest.clone();
+        match self
+            .db
+            .execute_blocking(move |conn| backup_database(conn, &dest_clone))
+        {
+            Ok(()) => {
+                self.status_line = format!("Backup saved: {}", dest.display());
+                self.last_error = None;
+            }
+            Err(e) => {
+                self.last_error = Some(format!("Backup failed: {e}"));
+            }
+        }
+    }
+
+    pub fn export_config_json_now(&mut self) {
+        let export = ConfigExport {
+            format_version: CONFIG_EXPORT_FORMAT_VERSION,
+            exported_at: chrono::Utc::now().to_rfc3339(),
+            note: Some(
+                "Secrets (passwords, keys, credential-bearing URLs) are intentionally excluded."
+                    .to_string(),
+            ),
+            devices: self
+                .tree
+                .iter()
+                .map(|g| ExportedDevice {
+                    id: g.device.id,
+                    name: g.device.name.clone(),
+                    host: g.device.host.clone(),
+                    http_scheme: g.device.http_scheme,
+                    http_port: g.device.http_port,
+                    rtsp_port: g.device.rtsp_port,
+                    username: g.device.username.clone(),
+                    enabled: g.device.enabled,
+                    cameras: g
+                        .cameras
+                        .iter()
+                        .map(|c| ExportedCamera {
+                            id: c.id,
+                            channel_id: c.channel_id.clone(),
+                            name: c.name.clone(),
+                            main_stream_id: c.main_stream_id.clone(),
+                            sub_stream_id: c.sub_stream_id.clone(),
+                            source: c.source,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            views: self
+                .views
+                .iter()
+                .map(|v| ExportedView {
+                    id: v.id,
+                    name: v.name.clone(),
+                    layout: v.layout.count(),
+                    slots: v
+                        .slots
+                        .iter()
+                        .map(|s| ExportedSlot {
+                            position: s.position,
+                            camera_id: s.camera_id,
+                            quality: s.quality,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+
+        let stamp = Local::now().format("%Y%m%d-%H%M%S");
+        let dir = resolve_data_dir().join("exports");
+        let dest = dir.join(format!("hikview-config-{stamp}.json"));
+        match export.to_json_pretty() {
+            Ok(json) => {
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    self.last_error = Some(format!("Create export dir failed: {e}"));
+                    return;
+                }
+                match std::fs::write(&dest, json) {
+                    Ok(()) => {
+                        self.status_line =
+                            format!("Config exported (no secrets): {}", dest.display());
+                        self.last_error = None;
+                    }
+                    Err(e) => self.last_error = Some(format!("Write export failed: {e}")),
+                }
+            }
+            Err(e) => self.last_error = Some(format!("Serialize config failed: {e}")),
         }
     }
 

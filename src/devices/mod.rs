@@ -160,6 +160,19 @@ impl DeviceManager {
             .await?)
     }
 
+    pub async fn set_camera_alias(
+        &self,
+        camera_id: Uuid,
+        alias: Option<String>,
+    ) -> Result<(), DeviceError> {
+        Ok(self
+            .db
+            .execute(move |conn| {
+                repositories::update_camera_alias(conn, camera_id, alias.as_deref())
+            })
+            .await?)
+    }
+
     /// Tests connection & Digest authentication against an unsaved endpoint configuration.
     pub async fn test_unsaved_connection(
         scheme: HttpScheme,

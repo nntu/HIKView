@@ -3,15 +3,15 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use chrono::{Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate};
 use eframe::egui;
 use secrecy::SecretString;
 use uuid::Uuid;
 
 use crate::app::AppController;
 use crate::core::{
-    Availability, Camera, Device, DeviceReachability, DeviceUpsert, GridLayout, HttpScheme,
-    StreamQuality,
+    AppSettings, Availability, Camera, Device, DeviceReachability, DeviceUpsert, GridLayout,
+    HttpScheme, RtspTransport, StreamQuality,
 };
 use crate::live::manager::{LiveManager, SlotStatus};
 use crate::live::reconnect::StreamLifecycleState;
@@ -92,6 +92,8 @@ pub struct HikViewApp {
     tree_filter: String,
     nvr_form: Option<NvrFormState>,
     manual_form: Option<ManualCamFormState>,
+    alias_form: Option<(Uuid, String, String)>,
+    settings_form: Option<(usize, RtspTransport)>,
     view_draft: Option<ViewDraft>,
     selected_slot: Option<u8>,
     fullscreen_slot: Option<u8>,
@@ -112,6 +114,8 @@ impl HikViewApp {
             tree_filter: String::new(),
             nvr_form: None,
             manual_form: None,
+            alias_form: None,
+            settings_form: None,
             view_draft: None,
             selected_slot: None,
             fullscreen_slot: None,
@@ -196,6 +200,12 @@ impl HikViewApp {
                 ui.horizontal(|ui| {
                     ui.heading("Saved Views");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Settings").clicked() {
+                            self.settings_form = Some((
+                                self.controller.settings.max_active_streams,
+                                self.controller.settings.rtsp_transport,
+                            ));
+                        }
                         if ui.button("+ New View").clicked() {
                             let order = self.controller.views.len() as i64;
                             self.view_draft = Some(ViewDraft::new_empty(
@@ -372,6 +382,13 @@ impl HikViewApp {
                                             let (devs, cams) =
                                                 self.controller.devices_and_cameras_maps();
                                             self.enter_playback(cam.id, &devs, &cams, ctx, false);
+                                        }
+                                        if ui.small_button("Alias").clicked() {
+                                            self.alias_form = Some((
+                                                cam.id,
+                                                cam.name.clone(),
+                                                cam.alias.clone().unwrap_or_default(),
+                                            ));
                                         }
                                     });
                                 }
@@ -582,8 +599,12 @@ impl HikViewApp {
         };
         let tile_w = ((avail.x - 16.0) / cols as f32).max(120.0);
         let tile_h = ((avail.y - 44.0) / cols as f32).max(90.0);
-        self.live
+        let due_reconnect = self
+            .live
             .tick_and_render(frame, tile_w as i32, tile_h as i32);
+        if !due_reconnect.is_empty() {
+            self.controller.live_dirty = true;
+        }
 
         ui.horizontal(|ui| {
             ui.heading(&view.name);
@@ -693,6 +714,8 @@ impl HikViewApp {
     fn render_dialogs(&mut self, ctx: &egui::Context) {
         self.render_nvr_dialog(ctx);
         self.render_manual_cam_dialog(ctx);
+        self.render_alias_dialog(ctx);
+        self.render_settings_dialog(ctx);
         self.render_delete_dialog(ctx);
 
         if let Some((target_layout, dropped_count)) = self.pending_shrink_confirm {
@@ -946,6 +969,92 @@ impl HikViewApp {
         }
     }
 
+    fn render_alias_dialog(&mut self, ctx: &egui::Context) {
+        let Some((cam_id, orig_name, mut alias_buf)) = self.alias_form.take() else {
+            return;
+        };
+        let mut keep_open = true;
+
+        egui::Window::new(format!("Set Camera Alias ({orig_name})"))
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Alias (leave empty to use discovery name):");
+                ui.text_edit_singleline(&mut alias_buf);
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        let next = (!alias_buf.trim().is_empty()).then_some(alias_buf.clone());
+                        self.controller.set_camera_alias(cam_id, next, ctx);
+                        keep_open = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        if keep_open {
+            self.alias_form = Some((cam_id, orig_name, alias_buf));
+        }
+    }
+
+    fn render_settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some((mut max_streams, mut transport)) = self.settings_form.take() else {
+            return;
+        };
+        let mut keep_open = true;
+
+        egui::Window::new("HikView Settings & Maintenance")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                egui::Grid::new("settings_grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Max active streams:");
+                        ui.add(egui::DragValue::new(&mut max_streams).range(1..=64));
+                        ui.end_row();
+
+                        ui.label("RTSP transport:");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut transport, RtspTransport::Tcp, "TCP (Default)");
+                            ui.radio_value(&mut transport, RtspTransport::Udp, "UDP");
+                        });
+                        ui.end_row();
+                    });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Backup SQLite DB").clicked() {
+                        self.controller.backup_database_now();
+                    }
+                    if ui.button("Export Config JSON (No Secrets)").clicked() {
+                        self.controller.export_config_json_now();
+                    }
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Save Settings").clicked() {
+                        let new_settings = AppSettings {
+                            startup_view_id: self.controller.settings.startup_view_id,
+                            max_active_streams: max_streams,
+                            rtsp_transport: transport,
+                        };
+                        self.controller.save_app_settings(new_settings, ctx);
+                        keep_open = false;
+                    }
+                    if ui.button("Close").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        if keep_open {
+            self.settings_form = Some((max_streams, transport));
+        }
+    }
+
     fn render_delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.controller.pending_delete.clone() else {
             return;
@@ -1114,6 +1223,44 @@ impl HikViewApp {
             }
             ui.label(self.playback.state.label());
         });
+
+        // Month calendar day strip highlighting cached days with recordings
+        if let (Some(c), Some(d)) = (cam, dev) {
+            let tz_offset = Local::now().offset().local_minus_utc();
+            let now_inst = Instant::now();
+            ui.horizontal_wrapped(|ui| {
+                ui.small("Month:");
+                for day in 1..=31 {
+                    let Some(date) = NaiveDate::from_ymd_opt(
+                        self.playback_date.year(),
+                        self.playback_date.month(),
+                        day,
+                    ) else {
+                        continue;
+                    };
+                    let key = CalendarCacheKey {
+                        device_id: d.id,
+                        camera_id: c.id,
+                        date,
+                        tz_offset_secs: tz_offset,
+                    };
+                    let has_rec = self
+                        .calendar_cache
+                        .get(&key, now_inst)
+                        .is_some_and(|s| !s.is_empty());
+                    let is_cur = date == self.playback_date;
+                    let label = if has_rec {
+                        format!("{day}*")
+                    } else {
+                        format!("{day}")
+                    };
+                    if ui.selectable_label(is_cur, label).clicked() {
+                        self.playback_date = date;
+                        self.enter_playback(cam_id, devices, cameras, ctx, false);
+                    }
+                }
+            });
+        }
         ui.separator();
 
         let avail = ui.available_size();

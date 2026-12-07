@@ -9,7 +9,7 @@ use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
 use crate::core::{Camera, Device, RtspTransport, percent_encode_userinfo, redact_url_userinfo};
-use crate::media::mpv::{MpvCore, MpvLibrary, MpvRenderContext};
+use crate::media::mpv::{MpvCore, MpvEndFileEvent, MpvLibrary, MpvRenderContext};
 use crate::media::renderer::GlVideoTile;
 use crate::playback::timeline::{LocalDayWindow, SeekResolution};
 use crate::providers::isapi::RecordingSegment;
@@ -194,6 +194,17 @@ impl PlaybackManager {
         }
 
         if let Some(session) = &mut self.session {
+            if let Some(end_ev) = session.core.poll_end_file() {
+                match end_ev {
+                    MpvEndFileEvent::Eof => {
+                        self.state = PlaybackState::Ended;
+                    }
+                    MpvEndFileEvent::Error(err) => {
+                        self.state = PlaybackState::SearchFailed(err);
+                    }
+                    MpvEndFileEvent::Other(_) => {}
+                }
+            }
             let _ = session
                 .tile
                 .ensure_size(frame, view_w.max(64), view_h.max(64));
