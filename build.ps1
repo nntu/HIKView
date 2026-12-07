@@ -1,0 +1,336 @@
+<#
+.SYNOPSIS
+    Build, check, test, and package HikView on Windows.
+
+.DESCRIPTION
+    Windows build script for HikView (Rust + eframe/glow + dynamic libmpv).
+    Defaults to targeting x86_64-pc-windows-msvc with --locked per AGENTS.md.
+    Optionally runs fmt/check/clippy/test, stages libmpv-2.dll/mpv-2.dll next to
+    built binaries, packages a runnable dist folder, or launches the app/example.
+
+.PARAMETER Release
+    Build using the Cargo release profile.
+
+.PARAMETER Check
+    Run cargo fmt --check, cargo check, cargo clippy (-D warnings), and cargo test
+    before building all targets.
+
+.PARAMETER Test
+    Run cargo test before building all targets.
+
+.PARAMETER Package
+    Stage built executables, config/example.json, README.md, and libmpv DLL (if found)
+    into DistDir (default: dist\windows-x64).
+
+.PARAMETER Clean
+    Run cargo clean before building.
+
+.PARAMETER Run
+    Run the main hikview executable after building.
+
+.PARAMETER RunExample
+    Run a Cargo example after building (e.g. -RunExample media_poc).
+
+.PARAMETER MpvDir
+    Directory containing libmpv-2.dll or mpv-2.dll to copy next to built binaries.
+    Falls back to $env:MPV_LIB_DIR, .\libs, .\assets, .\vendor, .\third_party\mpv, and PATH.
+
+.PARAMETER Target
+    Rust target triple (default: x86_64-pc-windows-msvc). Pass "" to use the host default.
+
+.PARAMETER DistDir
+    Destination directory when -Package is specified (default: .\dist\windows-x64).
+
+.PARAMETER NoLocked
+    Omit --locked from Cargo invocations.
+
+.EXAMPLE
+    .\build.ps1
+    Builds all targets in Debug mode for x86_64-pc-windows-msvc.
+
+.EXAMPLE
+    .\build.ps1 -Release -Check -Package
+    Runs fmt/check/clippy/test, builds Release binaries, and stages dist\windows-x64.
+
+.EXAMPLE
+    .\build.ps1 -RunExample media_poc -MpvDir C:\tools\mpv
+    Builds, copies libmpv-2.dll from C:\tools\mpv, and launches examples\media_poc.
+#>
+[CmdletBinding()]
+param(
+    [switch]$Release,
+    [switch]$Check,
+    [switch]$Test,
+    [switch]$Package,
+    [switch]$Clean,
+    [switch]$Run,
+    [string]$RunExample = "",
+    [string]$MpvDir = "",
+    [string]$Target = "x86_64-pc-windows-msvc",
+    [string]$DistDir = "",
+    [switch]$NoLocked
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+function Write-Step {
+    param([string]$Message)
+    Write-Host "==> $Message" -ForegroundColor Cyan
+}
+
+function Write-Warn {
+    param([string]$Message)
+    Write-Host "[WARN] $Message" -ForegroundColor Yellow
+}
+
+function Invoke-Cargo {
+    param([string[]]$CargoArgs)
+    Write-Host "  cargo $($CargoArgs -join ' ')" -ForegroundColor DarkGray
+    & cargo @CargoArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Command failed (exit code $LASTEXITCODE): cargo $($CargoArgs -join ' ')"
+    }
+}
+
+function Find-MpvDll {
+    param(
+        [string]$RepoRoot,
+        [string]$ExplicitDir
+    )
+
+    $dllNames = @("libmpv-2.dll", "mpv-2.dll")
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitDir)) {
+        if (-not (Test-Path -LiteralPath $ExplicitDir -PathType Container)) {
+            throw "Specified -MpvDir does not exist: $ExplicitDir"
+        }
+        foreach ($name in $dllNames) {
+            $candidate = Join-Path $ExplicitDir $name
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                return $candidate
+            }
+        }
+        throw "Neither libmpv-2.dll nor mpv-2.dll was found in -MpvDir: $ExplicitDir"
+    }
+
+    $searchDirs = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:MPV_LIB_DIR)) {
+        $searchDirs.Add($env:MPV_LIB_DIR)
+    }
+    $searchDirs.Add((Join-Path $RepoRoot "libs"))
+    $searchDirs.Add((Join-Path $RepoRoot "assets"))
+    $searchDirs.Add((Join-Path $RepoRoot "vendor"))
+    $searchDirs.Add((Join-Path $RepoRoot "third_party\mpv"))
+
+    if (-not [string]::IsNullOrWhiteSpace($env:PATH)) {
+        foreach ($p in ($env:PATH -split ";")) {
+            if (-not [string]::IsNullOrWhiteSpace($p)) {
+                $searchDirs.Add($p.Trim())
+            }
+        }
+    }
+
+    foreach ($dir in $searchDirs) {
+        if (Test-Path -LiteralPath $dir -PathType Container) {
+            foreach ($name in $dllNames) {
+                $candidate = Join-Path $dir $name
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                    return $candidate
+                }
+            }
+        }
+    }
+
+    return $null
+}
+
+function Assert-NativeCompiler {
+    param([string]$TargetTriple)
+
+    if ($TargetTriple -like "*msvc*") {
+        $cl = Get-Command "cl.exe" -ErrorAction SilentlyContinue
+        if ($null -ne $cl) {
+            return
+        }
+
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($vsPath)) {
+                return
+            }
+        }
+
+        throw "MSVC C/C++ build tools not found. Install Visual Studio Build Tools with 'Desktop development with C++' or pass -Target x86_64-pc-windows-gnu."
+    }
+
+    if ($TargetTriple -like "*gnu*") {
+        $gcc = Get-Command "gcc.exe" -ErrorAction SilentlyContinue
+        if ($null -eq $gcc) {
+            throw "MinGW gcc.exe not found in PATH for target '$TargetTriple'. Install MinGW-w64 or use -Target x86_64-pc-windows-msvc."
+        }
+    }
+}
+
+Push-Location $PSScriptRoot
+try {
+    $repoRoot = $PSScriptRoot
+
+    Write-Step "Checking Rust toolchain"
+    if ($null -eq (Get-Command "cargo" -ErrorAction SilentlyContinue)) {
+        throw "cargo not found in PATH. Install Rust via https://rustup.rs/."
+    }
+    if ($null -eq (Get-Command "rustc" -ErrorAction SilentlyContinue)) {
+        throw "rustc not found in PATH. Install Rust via https://rustup.rs/."
+    }
+
+    $effectiveTarget = $Target.Trim()
+    if (-not [string]::IsNullOrWhiteSpace($effectiveTarget)) {
+        $rustup = Get-Command "rustup" -ErrorAction SilentlyContinue
+        if ($null -ne $rustup) {
+            $installedTargets = & rustup target list --installed
+            if ($LASTEXITCODE -eq 0 -and ($installedTargets -notcontains $effectiveTarget)) {
+                Write-Step "Installing missing Rust target '$effectiveTarget'"
+                & rustup target add $effectiveTarget
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to install Rust target '$effectiveTarget'."
+                }
+            }
+        }
+        Assert-NativeCompiler -TargetTriple $effectiveTarget
+    }
+
+    $lockedArgs = @()
+    if (-not $NoLocked) {
+        $lockedArgs += "--locked"
+    }
+
+    $targetArgs = @()
+    if (-not [string]::IsNullOrWhiteSpace($effectiveTarget)) {
+        $targetArgs += @("--target", $effectiveTarget)
+    }
+
+    $profileName = if ($Release) { "release" } else { "debug" }
+    $profileArgs = if ($Release) { @("--release") } else { @() }
+
+    if ($Clean) {
+        Write-Step "Cleaning target directory"
+        Invoke-Cargo @("clean")
+    }
+
+    if ($Check) {
+        Write-Step "Checking formatting (cargo fmt)"
+        Invoke-Cargo @("fmt", "--all", "--", "--check")
+
+        Write-Step "Running cargo check"
+        Invoke-Cargo (@("check", "--all-targets") + $lockedArgs + $targetArgs)
+
+        Write-Step "Running cargo clippy"
+        Invoke-Cargo (@("clippy", "--all-targets") + $lockedArgs + $targetArgs + @("--", "-D", "warnings"))
+
+        Write-Step "Running unit & integration tests"
+        Invoke-Cargo (@("test") + $lockedArgs + $targetArgs)
+    }
+    elseif ($Test) {
+        Write-Step "Running unit & integration tests"
+        Invoke-Cargo (@("test") + $lockedArgs + $targetArgs)
+    }
+
+    Write-Step "Building all targets ($profileName)"
+    Invoke-Cargo (@("build", "--all-targets") + $profileArgs + $lockedArgs + $targetArgs)
+
+    $outDir = if ([string]::IsNullOrWhiteSpace($effectiveTarget)) {
+        Join-Path $repoRoot "target\$profileName"
+    }
+    else {
+        Join-Path $repoRoot "target\$effectiveTarget\$profileName"
+    }
+    $examplesOutDir = Join-Path $outDir "examples"
+
+    $mpvDll = Find-MpvDll -RepoRoot $repoRoot -ExplicitDir $MpvDir
+    if ($null -ne $mpvDll) {
+        $dllName = Split-Path $mpvDll -Leaf
+        Write-Step "Staging $dllName into build output"
+        if (Test-Path -LiteralPath $outDir -PathType Container) {
+            Copy-Item -LiteralPath $mpvDll -Destination (Join-Path $outDir $dllName) -Force
+        }
+        if (Test-Path -LiteralPath $examplesOutDir -PathType Container) {
+            Copy-Item -LiteralPath $mpvDll -Destination (Join-Path $examplesOutDir $dllName) -Force
+        }
+    }
+    else {
+        Write-Warn "libmpv-2.dll / mpv-2.dll not found. Build succeeded, but runtime launch requires libmpv-2.dll (or mpv-2.dll) next to the .exe or on PATH (see README.md)."
+    }
+
+    if ($Package) {
+        $stageDir = if ([string]::IsNullOrWhiteSpace($DistDir)) {
+            Join-Path $repoRoot "dist\windows-x64"
+        }
+        else {
+            $DistDir
+        }
+
+        Write-Step "Packaging Windows artifacts to $stageDir"
+        if (-not (Test-Path -LiteralPath $stageDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+        }
+
+        $mainExe = Join-Path $outDir "hikview.exe"
+        if (-not (Test-Path -LiteralPath $mainExe -PathType Leaf)) {
+            throw "Expected binary not found: $mainExe"
+        }
+        Copy-Item -LiteralPath $mainExe -Destination (Join-Path $stageDir "hikview.exe") -Force
+
+        $pocExe = Join-Path $examplesOutDir "media_poc.exe"
+        if (Test-Path -LiteralPath $pocExe -PathType Leaf) {
+            Copy-Item -LiteralPath $pocExe -Destination (Join-Path $stageDir "media_poc.exe") -Force
+        }
+
+        if ($null -ne $mpvDll) {
+            $dllName = Split-Path $mpvDll -Leaf
+            Copy-Item -LiteralPath $mpvDll -Destination (Join-Path $stageDir $dllName) -Force
+        }
+
+        $readmePath = Join-Path $repoRoot "README.md"
+        if (Test-Path -LiteralPath $readmePath -PathType Leaf) {
+            Copy-Item -LiteralPath $readmePath -Destination (Join-Path $stageDir "README.md") -Force
+        }
+
+        $exampleCfg = Join-Path $repoRoot "config\example.json"
+        if (Test-Path -LiteralPath $exampleCfg -PathType Leaf) {
+            $cfgOutDir = Join-Path $stageDir "config"
+            if (-not (Test-Path -LiteralPath $cfgOutDir -PathType Container)) {
+                New-Item -ItemType Directory -Path $cfgOutDir -Force | Out-Null
+            }
+            Copy-Item -LiteralPath $exampleCfg -Destination (Join-Path $cfgOutDir "example.json") -Force
+        }
+
+        Write-Host "  Packaged files in $stageDir" -ForegroundColor Green
+    }
+
+    if ($Run) {
+        $exePath = Join-Path $outDir "hikview.exe"
+        Write-Step "Running $exePath"
+        & $exePath
+        if ($LASTEXITCODE -ne 0) {
+            throw "hikview.exe exited with code $LASTEXITCODE"
+        }
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($RunExample)) {
+        $exampleExe = Join-Path $examplesOutDir "$RunExample.exe"
+        if (-not (Test-Path -LiteralPath $exampleExe -PathType Leaf)) {
+            throw "Example binary not found: $exampleExe"
+        }
+        Write-Step "Running example $exampleExe"
+        & $exampleExe
+        if ($LASTEXITCODE -ne 0) {
+            throw "$RunExample.exe exited with code $LASTEXITCODE"
+        }
+    }
+
+    Write-Step "Done ($profileName build in $outDir)"
+}
+finally {
+    Pop-Location
+}

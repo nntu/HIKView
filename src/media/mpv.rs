@@ -142,7 +142,7 @@ impl MpvLibrary {
 
         let mut last_err = String::from("no candidates tried");
         let mut loaded = None;
-        for name in candidates {
+        for &name in candidates {
             // SAFETY: Loading a system `libmpv` shared library; we only resolve documented C ABI symbols.
             match unsafe { Library::new(name) } {
                 Ok(lib) => {

@@ -6,16 +6,25 @@ license = "MIT OR Apache-2.0"
 description = "Lightweight Multi-NVR Live & Playback Viewer for Hikvision devices"
 
 [dependencies]
+aes-gcm = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 libc = "0.2"
-libloading = "0.8"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+libloading = "0.9.1"
+md-5 = "0.10"
+quick-xml = "0.37"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3.14"
