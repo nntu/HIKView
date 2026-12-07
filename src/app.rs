@@ -1,7 +1,7 @@
 //! Application state, async command dispatch, and offline-first startup orchestration.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -959,34 +959,11 @@ pub fn resolve_data_dir() -> PathBuf {
         return PathBuf::from(explicit);
     }
 
-    let portable = Path::new("data");
-    if portable.join("hikview.db").exists() || portable.join("master.key").exists() {
-        return portable.to_path_buf();
-    }
-
-    #[cfg(target_os = "windows")]
-    if let Ok(appdata) = std::env::var("APPDATA")
-        && !appdata.trim().is_empty()
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
     {
-        return PathBuf::from(appdata).join("HikView");
+        return exe_dir.join("data");
     }
 
-    #[cfg(target_os = "macos")]
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("HikView");
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("hikview");
-    }
-
-    portable.to_path_buf()
+    PathBuf::from("data")
 }
