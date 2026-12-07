@@ -1,0 +1,371 @@
+//! Live View session manager binding `StreamKey` diff, `libmpv` cores, and `GlVideoTile`s.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use secrecy::{ExposeSecret, SecretString};
+use uuid::Uuid;
+
+use crate::core::{
+    Availability, Camera, Device, ResolvedQuality, RtspTransport, View, percent_encode_userinfo,
+    redact_url_userinfo,
+};
+use crate::live::reconnect::{StreamHealthTracker, StreamLifecycleState};
+use crate::live::registry::{StreamKey, reconcile_desired_streams};
+use crate::media::mpv::{MpvCore, MpvLibrary, MpvRenderContext};
+use crate::media::renderer::GlVideoTile;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotStatus {
+    Empty,
+    CameraUnavailable(String),
+    BudgetExceeded,
+    MediaLibraryMissing(String),
+    Active(StreamKey),
+}
+
+struct LiveSession {
+    // Field order matters: `render_ctx` MUST drop before `core`.
+    render_ctx: MpvRenderContext,
+    core: MpvCore,
+    tile: GlVideoTile,
+    owners: BTreeSet<u8>,
+    health: StreamHealthTracker,
+    redacted_url: String,
+    rtsp_transport: RtspTransport,
+    next_retry_at: Option<Instant>,
+}
+
+pub struct LiveManager {
+    mpv_lib: Option<Arc<MpvLibrary>>,
+    lib_error: Option<String>,
+    sessions: HashMap<StreamKey, LiveSession>,
+    slot_statuses: HashMap<u8, SlotStatus>,
+    started_at: Instant,
+}
+
+impl Default for LiveManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveManager {
+    pub fn new() -> Self {
+        let (mpv_lib, lib_error) = match MpvLibrary::load() {
+            Ok(lib) => (Some(lib), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+        Self {
+            mpv_lib,
+            lib_error,
+            sessions: HashMap::new(),
+            slot_statuses: HashMap::new(),
+            started_at: Instant::now(),
+        }
+    }
+
+    pub fn lib_error(&self) -> Option<&str> {
+        self.lib_error.as_deref()
+    }
+
+    pub fn active_stream_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn slot_status(&self, position: u8) -> SlotStatus {
+        self.slot_statuses
+            .get(&position)
+            .cloned()
+            .unwrap_or(SlotStatus::Empty)
+    }
+
+    pub fn session_state(&self, key: &StreamKey) -> Option<&StreamLifecycleState> {
+        self.sessions.get(key).map(|s| &s.health.state)
+    }
+
+    pub fn session_texture_id(&self, key: &StreamKey) -> Option<egui::TextureId> {
+        self.sessions.get(key).map(|s| s.tile.texture_id())
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    /// Reconciles active `mpv` sessions against `view` on the UI/GL thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_view(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+        view: Option<&View>,
+        fullscreen_slot: Option<u8>,
+        devices: &HashMap<Uuid, Device>,
+        cameras: &HashMap<Uuid, Camera>,
+        passwords: &HashMap<Uuid, SecretString>,
+        rtsp_transport: RtspTransport,
+        max_active_streams: usize,
+    ) {
+        let Some(view) = view else {
+            self.stop_all();
+            return;
+        };
+
+        self.slot_statuses.clear();
+        let mut desired_slots: Vec<(u8, StreamKey)> = Vec::new();
+        let mut resolved_urls: HashMap<StreamKey, (String, String)> = HashMap::new();
+
+        for slot in &view.slots {
+            if slot.position >= view.layout.count() {
+                continue;
+            }
+            let Some(cam_id) = slot.camera_id else {
+                self.slot_statuses.insert(slot.position, SlotStatus::Empty);
+                continue;
+            };
+            let Some(cam) = cameras.get(&cam_id) else {
+                self.slot_statuses.insert(
+                    slot.position,
+                    SlotStatus::CameraUnavailable("Camera not found".to_string()),
+                );
+                continue;
+            };
+            if cam.availability == Availability::Unavailable {
+                self.slot_statuses.insert(
+                    slot.position,
+                    SlotStatus::CameraUnavailable(format!("{} (Unavailable)", cam.display_name())),
+                );
+                continue;
+            }
+            let Some(dev) = devices.get(&cam.device_id) else {
+                self.slot_statuses.insert(
+                    slot.position,
+                    SlotStatus::CameraUnavailable("NVR missing".to_string()),
+                );
+                continue;
+            };
+            if !dev.enabled {
+                self.slot_statuses.insert(
+                    slot.position,
+                    SlotStatus::CameraUnavailable(format!("{} (NVR disabled)", dev.name)),
+                );
+                continue;
+            }
+
+            let is_fullscreen = fullscreen_slot == Some(slot.position);
+            let quality = slot.quality.resolve(view.layout, is_fullscreen);
+            let key = StreamKey::live(dev.id, &cam.channel_id, quality);
+
+            let Some(pw) = passwords.get(&dev.id) else {
+                self.slot_statuses.insert(
+                    slot.position,
+                    SlotStatus::CameraUnavailable("Credentials missing".to_string()),
+                );
+                continue;
+            };
+
+            let raw_url = build_rtsp_url(dev, cam, quality, pw);
+            let redacted = redact_url_userinfo(&raw_url);
+            resolved_urls.insert(key.clone(), (raw_url, redacted));
+            desired_slots.push((slot.position, key));
+        }
+
+        let active_keys: HashSet<StreamKey> = self.sessions.keys().cloned().collect();
+        let plan = reconcile_desired_streams(&desired_slots, &active_keys, max_active_streams);
+
+        for stop_key in plan.to_stop {
+            if let Some(session) = self.sessions.remove(&stop_key) {
+                let _ = session.core.stop();
+            }
+        }
+
+        for (keep_key, owners) in plan.to_keep {
+            for pos in &owners {
+                self.slot_statuses
+                    .insert(*pos, SlotStatus::Active(keep_key.clone()));
+            }
+            if let Some(session) = self.sessions.get_mut(&keep_key) {
+                session.owners = owners;
+            }
+        }
+
+        for (rejected_key, owners) in plan.budget_rejected {
+            let _ = rejected_key;
+            for pos in owners {
+                self.slot_statuses.insert(pos, SlotStatus::BudgetExceeded);
+            }
+        }
+
+        let Some(lib) = self.mpv_lib.clone() else {
+            let err_msg = self
+                .lib_error
+                .clone()
+                .unwrap_or_else(|| "libmpv not loaded".to_string());
+            for (_, owners) in plan.to_open {
+                for pos in owners {
+                    self.slot_statuses
+                        .insert(pos, SlotStatus::MediaLibraryMissing(err_msg.clone()));
+                }
+            }
+            return;
+        };
+
+        for (open_key, owners) in plan.to_open {
+            let Some((raw_url, redacted)) = resolved_urls.get(&open_key) else {
+                continue;
+            };
+            for pos in &owners {
+                self.slot_statuses
+                    .insert(*pos, SlotStatus::Active(open_key.clone()));
+            }
+            if let Ok(session) =
+                Self::open_session(ctx, frame, lib.clone(), raw_url, redacted.clone(), owners, rtsp_transport)
+            {
+                self.sessions.insert(open_key, session);
+            }
+        }
+    }
+
+    fn open_session(
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+        lib: Arc<MpvLibrary>,
+        raw_url: &str,
+        redacted_url: String,
+        owners: BTreeSet<u8>,
+        rtsp_transport: RtspTransport,
+    ) -> Result<LiveSession, String> {
+        let core = MpvCore::new(lib.clone()).map_err(|e| e.to_string())?;
+        let transport = match rtsp_transport {
+            RtspTransport::Tcp => "tcp",
+            RtspTransport::Udp => "udp",
+        };
+        core.configure_live_defaults(transport)
+            .map_err(|e| e.to_string())?;
+
+        let render_ctx = MpvRenderContext::new(&core, ctx.clone(), |name| {
+            frame
+                .gl()
+                .map(|gl| gl.get_proc_address(name) as *mut c_void)
+                .unwrap_or(std::ptr::null_mut())
+        })
+        .map_err(|e| e.to_string())?;
+
+        let tile = GlVideoTile::new(frame, 640, 360).map_err(|e| e.to_string())?;
+        let mut health = StreamHealthTracker::new();
+        let _gen = health.begin_connect();
+
+        if let Err(err) = core.load_file(raw_url) {
+            let now_ms = 0;
+            health.on_error(health.generation, false, err.to_string(), now_ms, 0.1);
+        }
+
+        Ok(LiveSession {
+            render_ctx,
+            core,
+            tile,
+            owners,
+            health,
+            redacted_url,
+            rtsp_transport,
+            next_retry_at: None,
+        })
+    }
+
+    /// Renders updated frames into FBOs and updates monotonic stale detection.
+    pub fn tick_and_render(&mut self, frame: &mut eframe::Frame, tile_w: i32, tile_h: i32) {
+        let now_ms = self.now_ms();
+        let now_inst = Instant::now();
+
+        for session in self.sessions.values_mut() {
+            let _ = session.tile.ensure_size(frame, tile_w.max(64), tile_h.max(64));
+            if session.render_ctx.take_needs_render() {
+                if let Err(err) = session.tile.render(&session.render_ctx) {
+                    let delay = session.health.on_error(
+                        session.health.generation,
+                        false,
+                        format!("render error ({}): {err}", session.redacted_url),
+                        now_ms,
+                        0.1,
+                    );
+                    if let Some(d) = delay {
+                        session.next_retry_at = Some(now_inst + d);
+                    }
+                } else {
+                    let hwdec = session
+                        .core
+                        .get_property_string("hwdec-current")
+                        .unwrap_or_else(|| "none".to_string());
+                    session
+                        .health
+                        .on_frame_presented(session.health.generation, now_ms, &hwdec);
+                    session.next_retry_at = None;
+                }
+            } else {
+                session.health.check_stale(now_ms);
+            }
+
+            if let Some(retry_at) = session.next_retry_at
+                && now_inst >= retry_at
+            {
+                session.next_retry_at = None;
+                let transport = match session.rtsp_transport {
+                    RtspTransport::Tcp => "tcp",
+                    RtspTransport::Udp => "udp",
+                };
+                let _ = session.core.configure_live_defaults(transport);
+                let _ = session.health.begin_connect();
+                // Retry uses `mpv` reload if url was loaded; full re-open can be triggered on next reconcile.
+                let _ = Duration::from_millis(0);
+            }
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        for (_, session) in self.sessions.drain() {
+            let _ = session.core.stop();
+        }
+        self.slot_statuses.clear();
+    }
+}
+
+impl Drop for LiveManager {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+pub fn build_rtsp_url(
+    device: &Device,
+    camera: &Camera,
+    quality: ResolvedQuality,
+    password: &SecretString,
+) -> String {
+    let stream_id = match quality {
+        ResolvedQuality::Main => camera
+            .main_stream_id
+            .clone()
+            .unwrap_or_else(|| format!("{}01", camera.channel_id)),
+        ResolvedQuality::Sub => camera
+            .sub_stream_id
+            .clone()
+            .or_else(|| camera.main_stream_id.clone())
+            .unwrap_or_else(|| format!("{}02", camera.channel_id)),
+    };
+
+    let user = percent_encode_userinfo(&device.username);
+    let pass = percent_encode_userinfo(password.expose_secret());
+    let host_part = if device.host.contains(':') && !device.host.starts_with('[') {
+        format!("[{}]", device.host)
+    } else {
+        device.host.clone()
+    };
+
+    format!(
+        "rtsp://{user}:{pass}@{host_part}:{}/Streaming/channels/{stream_id}",
+        device.rtsp_port
+    )
+}

@@ -1,9 +1,19 @@
-//! SQLite storage bootstrap, PRAGMA verification, and versioned migrations.
+//! SQLite storage bootstrap, PRAGMA verification, versioned migrations, backup, and DB worker.
+
+pub mod repositories;
 
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{self, JoinHandle};
 
 use rusqlite::Connection;
+use rusqlite::backup::Backup;
 use thiserror::Error;
+use uuid::Uuid;
+
+use crate::core::{CoreError, Device, DeviceUpsert};
+use crate::security::crypto::{CryptoError, DataEncryptionKey};
+use crate::security::key_manager::KeyManagerError;
 
 pub const MIGRATION_0001: &str = include_str!("../../migrations/0001_initial.sql");
 
@@ -12,14 +22,41 @@ pub enum StorageError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
+    #[error("domain error: {0}")]
+    Core(#[from] CoreError),
+
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+
+    #[error("key manager error: {0}")]
+    KeyManager(#[from] KeyManagerError),
+
     #[error("database schema version {found} is newer than supported version {supported}")]
     SchemaTooNew { found: i64, supported: i64 },
+
+    #[error("{0} not found")]
+    NotFound(&'static str),
+
+    #[error("missing credentials for device {0}")]
+    MissingCredentials(Uuid),
+
+    #[error("corrupt database data: {0}")]
+    CorruptData(String),
+
+    #[error("database worker channel closed")]
+    WorkerClosed,
 }
 
 const LATEST_SCHEMA_VERSION: i64 = 1;
 
 /// Opens a local SQLite database, enforces required PRAGMAs, and applies pending migrations.
 pub fn open_and_migrate(path: &Path) -> Result<Connection, StorageError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| StorageError::CorruptData(format!("create db dir: {e}")))?;
+    }
     let mut conn = Connection::open(path)?;
     configure_connection(&conn)?;
     apply_migrations(&mut conn)?;
@@ -35,6 +72,20 @@ pub fn open_in_memory_and_migrate() -> Result<Connection, StorageError> {
     )?;
     apply_migrations(&mut conn)?;
     Ok(conn)
+}
+
+/// Performs a consistent online backup using SQLite's Backup API (safe under WAL mode).
+pub fn backup_database(src: &Connection, dest_path: &Path) -> Result<(), StorageError> {
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| StorageError::CorruptData(format!("create backup dir: {e}")))?;
+    }
+    let mut dest = Connection::open(dest_path)?;
+    let backup = Backup::new(src, &mut dest)?;
+    backup.run_to_completion(100, std::time::Duration::from_millis(10), None)?;
+    Ok(())
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
@@ -84,10 +135,101 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+type DbTask = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
+
+enum WorkerMsg {
+    Run(DbTask),
+    Shutdown,
+}
+
+/// Single dedicated database worker owning the SQLite `Connection`.
+pub struct DbWorker {
+    tx: SyncSender<WorkerMsg>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DbWorker {
+    pub fn start(mut conn: Connection) -> Self {
+        let (tx, rx): (SyncSender<WorkerMsg>, Receiver<WorkerMsg>) = mpsc::sync_channel(64);
+        let handle = thread::Builder::new()
+            .name("hikview-db-worker".to_string())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        WorkerMsg::Run(task) => task(&mut conn),
+                        WorkerMsg::Shutdown => break,
+                    }
+                }
+            })
+            .expect("spawn db worker thread");
+
+        Self {
+            tx,
+            handle: Some(handle),
+        }
+    }
+
+    /// Executes a synchronous closure on the DB worker thread and returns its result.
+    pub async fn execute<F, T>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, StorageError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+        let task: DbTask = Box::new(move |conn| {
+            let _ = resp_tx.send(f(conn));
+        });
+        self.tx
+            .send(WorkerMsg::Run(task))
+            .map_err(|_| StorageError::WorkerClosed)?;
+        resp_rx.await.map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    /// Blocking helper for synchronous startup/teardown paths.
+    pub fn execute_blocking<F, T>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&mut Connection) -> Result<T, StorageError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        let task: DbTask = Box::new(move |conn| {
+            let _ = resp_tx.send(f(conn));
+        });
+        self.tx
+            .send(WorkerMsg::Run(task))
+            .map_err(|_| StorageError::WorkerClosed)?;
+        resp_rx.recv().map_err(|_| StorageError::WorkerClosed)?
+    }
+
+    pub fn upsert_device_blocking(
+        &self,
+        input: DeviceUpsert,
+        dek: DataEncryptionKey,
+    ) -> Result<Device, StorageError> {
+        self.execute_blocking(move |conn| repositories::upsert_device(conn, &input, &dek))
+    }
+}
+
+impl Drop for DbWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WorkerMsg::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
+    use crate::core::{
+        Availability, CameraSource, GridLayout, HttpScheme, StreamQuality, View, ViewSlot,
+    };
+    use crate::providers::isapi::DiscoveredCamera;
+    use crate::providers::manual::ManualChannelSpec;
+    use crate::storage::repositories::*;
+    use secrecy::{ExposeSecret, SecretString};
+    use tempfile::{NamedTempFile, TempDir};
 
     #[test]
     fn migration_enforces_foreign_keys_and_constraints() {
@@ -106,7 +248,6 @@ mod tests {
             .expect("read schema version");
         assert_eq!(version, 1);
 
-        // Invalid layout (5) must be rejected by CHECK constraint.
         let bad_layout = conn.execute(
             "INSERT INTO views (id, name, layout, sort_order, created_at, updated_at)
              VALUES ('v1', 'Bad', 5, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
@@ -114,7 +255,6 @@ mod tests {
         );
         assert!(bad_layout.is_err());
 
-        // Orphan camera insert must be rejected by FK constraint.
         let orphan_cam = conn.execute(
             "INSERT INTO cameras (id, device_id, channel_id, name, source, availability, created_at, updated_at)
              VALUES ('c1', 'missing-dev', '1', 'Cam', 'discovered', 'unknown', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
@@ -140,5 +280,172 @@ mod tests {
                 supported: 1
             }
         ));
+    }
+
+    #[test]
+    fn encrypted_credentials_never_leak_plaintext_to_db_and_backup_restores() {
+        let dir = TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("hikview.db");
+        let backup_path = dir.path().join("hikview.backup.db");
+        let dek = DataEncryptionKey::generate();
+        let dev_id = Uuid::new_v4();
+        let secret_text = "SuperSecretNVR!987654";
+
+        {
+            let mut conn = open_and_migrate(&db_path).expect("open db");
+            upsert_crypto_metadata_automatic(&conn, &dek).expect("crypto meta");
+
+            upsert_device(
+                &mut conn,
+                &DeviceUpsert {
+                    id: dev_id,
+                    name: "HQ NVR".to_string(),
+                    host: "192.168.1.64".to_string(),
+                    http_scheme: HttpScheme::Http,
+                    http_port: 80,
+                    rtsp_port: 554,
+                    username: "admin".to_string(),
+                    password: Some(SecretString::from(secret_text.to_string())),
+                    enabled: true,
+                },
+                &dek,
+            )
+            .expect("insert device");
+
+            let pw = get_device_password(&conn, dev_id, &dek).expect("decrypt password");
+            assert_eq!(pw.expose_secret(), secret_text);
+
+            backup_database(&conn, &backup_path).expect("backup db");
+        }
+
+        // Verify raw DB file does not contain plaintext password
+        let raw_bytes = std::fs::read(&db_path).expect("read db bytes");
+        assert!(
+            !raw_bytes
+                .windows(secret_text.len())
+                .any(|w| w == secret_text.as_bytes()),
+            "plaintext password must never appear in SQLite file"
+        );
+
+        // Verify backup restores cleanly and decrypts with same DEK
+        let restored = open_and_migrate(&backup_path).expect("open backup");
+        let pw = get_device_password(&restored, dev_id, &dek).expect("decrypt from backup");
+        assert_eq!(pw.expose_secret(), secret_text);
+    }
+
+    #[test]
+    fn reconciliation_preserves_ids_and_nvr_delete_clears_only_affected_slots() {
+        let mut conn = open_in_memory_and_migrate().expect("open mem db");
+        let dek = DataEncryptionKey::generate();
+        let dev1 = Uuid::new_v4();
+        let dev2 = Uuid::new_v4();
+
+        for (id, name, host) in [(dev1, "NVR-1", "10.0.0.1"), (dev2, "NVR-2", "10.0.0.2")] {
+            upsert_device(
+                &mut conn,
+                &DeviceUpsert {
+                    id,
+                    name: name.to_string(),
+                    host: host.to_string(),
+                    http_scheme: HttpScheme::Http,
+                    http_port: 80,
+                    rtsp_port: 554,
+                    username: "admin".to_string(),
+                    password: Some(SecretString::from("pass".to_string())),
+                    enabled: true,
+                },
+                &dek,
+            )
+            .expect("upsert dev");
+        }
+
+        // Both NVRs have channel_id "1" -> must get distinct camera_ids
+        let cams1 = reconcile_discovered_cameras(
+            &mut conn,
+            dev1,
+            &[DiscoveredCamera {
+                channel_id: "1".to_string(),
+                name: "Gate".to_string(),
+                main_stream_id: Some("101".to_string()),
+                sub_stream_id: Some("102".to_string()),
+                online: Some(true),
+                codec: None,
+                resolution: None,
+            }],
+            true,
+        )
+        .expect("reconcile dev1");
+        let cams2 = reconcile_discovered_cameras(
+            &mut conn,
+            dev2,
+            &[DiscoveredCamera {
+                channel_id: "1".to_string(),
+                name: "Gate".to_string(),
+                main_stream_id: Some("101".to_string()),
+                sub_stream_id: Some("102".to_string()),
+                online: Some(true),
+                codec: None,
+                resolution: None,
+            }],
+            true,
+        )
+        .expect("reconcile dev2");
+
+        assert_ne!(cams1[0].id, cams2[0].id);
+
+        // Partial discovery with empty list must NOT mark camera unavailable
+        let partial = reconcile_discovered_cameras(&mut conn, dev1, &[], false).expect("partial");
+        assert_eq!(partial[0].availability, Availability::Available);
+
+        // Complete discovery with empty list marks discovered camera unavailable, preserving UUID
+        let missing = reconcile_discovered_cameras(&mut conn, dev1, &[], true).expect("missing");
+        assert_eq!(missing[0].id, cams1[0].id);
+        assert_eq!(missing[0].availability, Availability::Unavailable);
+
+        // Manual camera on dev1
+        let manual = upsert_manual_camera(
+            &mut conn,
+            dev1,
+            &ManualChannelSpec::validate("9", "Manual Cam", Some("901"), None).expect("spec"),
+        )
+        .expect("manual cam");
+        assert_eq!(manual.source, CameraSource::Manual);
+
+        // Save View referencing cams1[0] and cams2[0]
+        let view_id = Uuid::new_v4();
+        save_view_transactional(
+            &mut conn,
+            &View {
+                id: view_id,
+                name: "Multi-NVR".to_string(),
+                layout: GridLayout::Four,
+                sort_order: 0,
+                slots: vec![
+                    ViewSlot {
+                        position: 0,
+                        camera_id: Some(cams1[0].id),
+                        quality: StreamQuality::Auto,
+                    },
+                    ViewSlot {
+                        position: 1,
+                        camera_id: Some(cams2[0].id),
+                        quality: StreamQuality::Main,
+                    },
+                ],
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+        )
+        .expect("save view");
+
+        let affected = affected_views_for_device(&conn, dev1).expect("affected views");
+        assert_eq!(affected.len(), 1);
+        assert_eq!(affected[0].0, view_id);
+
+        // Delete dev1 -> slot 0 becomes NULL, slot 1 remains cams2[0].id
+        assert!(delete_device_transactional(&mut conn, dev1).expect("delete dev1"));
+        let views = list_views(&conn).expect("list views");
+        assert_eq!(views[0].slots[0].camera_id, None);
+        assert_eq!(views[0].slots[1].camera_id, Some(cams2[0].id));
     }
 }

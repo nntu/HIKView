@@ -1,0 +1,490 @@
+//! Application state, async command dispatch, and offline-first startup orchestration.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+
+use eframe::egui;
+use secrecy::SecretString;
+use tokio::runtime::Runtime;
+use uuid::Uuid;
+
+use crate::core::{DeviceReachability, DeviceUpsert, HttpScheme};
+use crate::devices::{DeviceManager, DeviceTreeGroup};
+use crate::providers::manual::ManualChannelSpec;
+use crate::security::key_manager::{
+    KeyManagerError, load_or_create_automatic_key, reset_automatic_key_explicit,
+};
+use crate::storage::{DbWorker, open_and_migrate, repositories};
+
+pub enum AppEvent {
+    TreeLoaded(Vec<DeviceTreeGroup>),
+    ConnectionTested {
+        device_id: Option<Uuid>,
+        reachability: DeviceReachability,
+        message: String,
+    },
+    DiscoveryFinished {
+        device_id: Uuid,
+        message: String,
+    },
+    DeletePreview {
+        device_id: Uuid,
+        device_name: String,
+        affected_views: Vec<(Uuid, String)>,
+    },
+    StatusMessage(String),
+    ErrorMessage(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingDelete {
+    pub device_id: Uuid,
+    pub device_name: String,
+    pub affected_views: Vec<(Uuid, String)>,
+}
+
+pub struct AppController {
+    runtime: Runtime,
+    db: Arc<DbWorker>,
+    manager: Option<Arc<DeviceManager>>,
+    key_path: PathBuf,
+    pub key_error: Option<String>,
+    pub tree: Vec<DeviceTreeGroup>,
+    pub reachability: HashMap<Uuid, DeviceReachability>,
+    pub status_line: String,
+    pub last_error: Option<String>,
+    pub pending_delete: Option<PendingDelete>,
+    event_tx: Sender<AppEvent>,
+    event_rx: Receiver<AppEvent>,
+}
+
+impl AppController {
+    pub fn bootstrap() -> Result<Self, String> {
+        let data_dir = resolve_data_dir();
+        let db_path = data_dir.join("hikview.db");
+        let key_path = data_dir.join("master.key");
+
+        let conn = open_and_migrate(&db_path).map_err(|e| format!("Database init failed: {e}"))?;
+        let has_creds = repositories::has_any_encrypted_credentials(&conn)
+            .map_err(|e| format!("Database check failed: {e}"))?;
+
+        let db = Arc::new(DbWorker::start(conn));
+        let runtime = Runtime::new().map_err(|e| format!("Failed to start tokio runtime: {e}"))?;
+
+        let (event_tx, event_rx) = mpsc::channel();
+
+        let (manager, key_error, status_line) = match load_or_create_automatic_key(
+            &key_path, has_creds,
+        ) {
+            Ok(dek) => {
+                let dek_clone = dek.clone();
+                let _ = db.execute_blocking(move |c| {
+                    repositories::upsert_crypto_metadata_automatic(c, &dek_clone)
+                });
+                let mgr = Arc::new(DeviceManager::new(db.clone(), dek));
+                (
+                    Some(mgr),
+                    None,
+                    format!("Ready (DB: {})", db_path.display()),
+                )
+            }
+            Err(KeyManagerError::KeyMissing(p)) => (
+                None,
+                Some(format!(
+                    "master.key is missing at {}. Existing encrypted NVR passwords cannot be unlocked.",
+                    p.display()
+                )),
+                "Key recovery required (offline metadata readable)".to_string(),
+            ),
+            Err(KeyManagerError::KeyCorrupt(p, reason)) => (
+                None,
+                Some(format!(
+                    "master.key is corrupt at {} ({reason}). Existing encrypted NVR passwords cannot be unlocked.",
+                    p.display()
+                )),
+                "Key recovery required (offline metadata readable)".to_string(),
+            ),
+            Err(err) => return Err(format!("Key manager error: {err}")),
+        };
+
+        let mut controller = Self {
+            runtime,
+            db,
+            manager,
+            key_path,
+            key_error,
+            tree: Vec::new(),
+            reachability: HashMap::new(),
+            status_line,
+            last_error: None,
+            pending_delete: None,
+            event_tx,
+            event_rx,
+        };
+
+        controller.load_initial_offline_tree();
+        Ok(controller)
+    }
+
+    fn load_initial_offline_tree(&mut self) {
+        let res = self.db.execute_blocking(|conn| {
+            let devs = repositories::list_devices(conn)?;
+            let cams = repositories::list_all_cameras(conn)?;
+            Ok((devs, cams))
+        });
+
+        if let Ok((devices, cameras)) = res {
+            let mut by_dev: HashMap<Uuid, Vec<_>> = HashMap::new();
+            for cam in cameras {
+                by_dev.entry(cam.device_id).or_default().push(cam);
+            }
+            self.tree = devices
+                .into_iter()
+                .map(|device| DeviceTreeGroup {
+                    cameras: by_dev.remove(&device.id).unwrap_or_default(),
+                    reachability: DeviceReachability::Unknown,
+                    device,
+                })
+                .collect();
+        }
+    }
+
+    pub fn poll_events(&mut self) {
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                AppEvent::TreeLoaded(tree) => {
+                    self.tree = tree;
+                }
+                AppEvent::ConnectionTested {
+                    device_id,
+                    reachability,
+                    message,
+                } => {
+                    if let Some(id) = device_id {
+                        self.reachability.insert(id, reachability);
+                        if let Some(group) = self.tree.iter_mut().find(|g| g.device.id == id) {
+                            group.reachability = reachability;
+                        }
+                    }
+                    self.status_line = message;
+                    self.last_error = None;
+                }
+                AppEvent::DiscoveryFinished { device_id, message } => {
+                    self.reachability
+                        .insert(device_id, DeviceReachability::Reachable);
+                    self.status_line = message;
+                    self.last_error = None;
+                }
+                AppEvent::DeletePreview {
+                    device_id,
+                    device_name,
+                    affected_views,
+                } => {
+                    self.pending_delete = Some(PendingDelete {
+                        device_id,
+                        device_name,
+                        affected_views,
+                    });
+                }
+                AppEvent::StatusMessage(msg) => {
+                    self.status_line = msg;
+                    self.last_error = None;
+                }
+                AppEvent::ErrorMessage(err) => {
+                    self.last_error = Some(err);
+                }
+            }
+        }
+    }
+
+    pub fn refresh_tree(&self, ctx: &egui::Context) {
+        let Some(mgr) = self.manager.clone() else {
+            return;
+        };
+        let reach = self.reachability.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+
+        self.runtime.spawn(async move {
+            match mgr.load_offline_tree(&reach).await {
+                Ok(tree) => {
+                    let _ = tx.send(AppEvent::TreeLoaded(tree));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn save_device(&self, input: DeviceUpsert, ctx: &egui::Context) {
+        let Some(mgr) = self.manager.clone() else {
+            let _ = self.event_tx.send(AppEvent::ErrorMessage(
+                "Key recovery required before saving credentials".to_string(),
+            ));
+            return;
+        };
+        let reach = self.reachability.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+
+        self.runtime.spawn(async move {
+            match mgr.save_device(input).await {
+                Ok(dev) => {
+                    let _ = tx.send(AppEvent::StatusMessage(format!("Saved NVR '{}'", dev.name)));
+                    if let Ok(tree) = mgr.load_offline_tree(&reach).await {
+                        let _ = tx.send(AppEvent::TreeLoaded(tree));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(format!("Save NVR failed: {e}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn test_unsaved(
+        &self,
+        scheme: HttpScheme,
+        host: String,
+        port: u16,
+        username: String,
+        password: SecretString,
+        ctx: &egui::Context,
+    ) {
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            match DeviceManager::test_unsaved_connection(scheme, &host, port, &username, password)
+                .await
+            {
+                Ok(info) => {
+                    let model = info.model.unwrap_or_else(|| "Unknown model".to_string());
+                    let _ = tx.send(AppEvent::ConnectionTested {
+                        device_id: None,
+                        reachability: DeviceReachability::Reachable,
+                        message: format!("Connection OK ({model})"),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(format!(
+                        "Connection test failed: {e}"
+                    )));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn test_device(&self, device_id: Uuid, ctx: &egui::Context) {
+        let Some(mgr) = self.manager.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            match mgr.test_device_connection(device_id).await {
+                Ok(info) => {
+                    let model = info.model.unwrap_or_else(|| "Unknown model".to_string());
+                    let _ = tx.send(AppEvent::ConnectionTested {
+                        device_id: Some(device_id),
+                        reachability: DeviceReachability::Reachable,
+                        message: format!("NVR reachable ({model})"),
+                    });
+                }
+                Err(e) => {
+                    let reach = match &e {
+                        crate::devices::DeviceError::Provider(
+                            crate::providers::isapi::ProviderError::Auth,
+                        ) => DeviceReachability::AuthError,
+                        _ => DeviceReachability::Offline,
+                    };
+                    let _ = tx.send(AppEvent::ConnectionTested {
+                        device_id: Some(device_id),
+                        reachability: reach,
+                        message: format!("Connection check failed: {e}"),
+                    });
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn discover_device(&self, device_id: Uuid, ctx: &egui::Context) {
+        let Some(mgr) = self.manager.clone() else {
+            return;
+        };
+        let reach = self.reachability.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            match mgr.discover_device(device_id).await {
+                Ok(report) => {
+                    let count = report.cameras.len();
+                    let _ = tx.send(AppEvent::DiscoveryFinished {
+                        device_id,
+                        message: format!(
+                            "Discovered {count} camera(s) (complete={})",
+                            report.complete
+                        ),
+                    });
+                    if let Ok(tree) = mgr.load_offline_tree(&reach).await {
+                        let _ = tx.send(AppEvent::TreeLoaded(tree));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(format!("Discovery failed: {e}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn add_manual_camera(&self, device_id: Uuid, spec: ManualChannelSpec, ctx: &egui::Context) {
+        let Some(mgr) = self.manager.clone() else {
+            return;
+        };
+        let reach = self.reachability.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            match mgr.add_manual_camera(device_id, spec).await {
+                Ok(cam) => {
+                    let _ = tx.send(AppEvent::StatusMessage(format!(
+                        "Added manual channel {} ('{}')",
+                        cam.channel_id, cam.name
+                    )));
+                    if let Ok(tree) = mgr.load_offline_tree(&reach).await {
+                        let _ = tx.send(AppEvent::TreeLoaded(tree));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(format!(
+                        "Add manual camera failed: {e}"
+                    )));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn request_delete_preview(
+        &self,
+        device_id: Uuid,
+        device_name: String,
+        ctx: &egui::Context,
+    ) {
+        let Some(mgr) = self.manager.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            match mgr.affected_views(device_id).await {
+                Ok(affected_views) => {
+                    let _ = tx.send(AppEvent::DeletePreview {
+                        device_id,
+                        device_name,
+                        affected_views,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(format!(
+                        "Delete preview failed: {e}"
+                    )));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn confirm_delete_device(&mut self, device_id: Uuid, ctx: &egui::Context) {
+        self.pending_delete = None;
+        let Some(mgr) = self.manager.clone() else {
+            return;
+        };
+        let reach = self.reachability.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            match mgr.delete_device(device_id).await {
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::StatusMessage("NVR deleted".to_string()));
+                    if let Ok(tree) = mgr.load_offline_tree(&reach).await {
+                        let _ = tx.send(AppEvent::TreeLoaded(tree));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(format!("Delete failed: {e}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn explicit_reset_credentials(&mut self, ctx: &egui::Context) {
+        match reset_automatic_key_explicit(&self.key_path) {
+            Ok(dek) => {
+                let dek_clone = dek.clone();
+                if let Err(e) = self.db.execute_blocking(move |conn| {
+                    repositories::clear_all_device_credentials(conn)?;
+                    repositories::upsert_crypto_metadata_automatic(conn, &dek_clone)
+                }) {
+                    self.last_error = Some(format!("Failed to reset DB credentials: {e}"));
+                    return;
+                }
+                self.manager = Some(Arc::new(DeviceManager::new(self.db.clone(), dek)));
+                self.key_error = None;
+                self.status_line =
+                    "Generated new master.key; please re-enter NVR passwords.".to_string();
+                self.refresh_tree(ctx);
+            }
+            Err(e) => {
+                self.last_error = Some(format!("Failed to reset master.key: {e}"));
+            }
+        }
+    }
+}
+
+pub fn resolve_data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("HIKVIEW_DATA_DIR")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+
+    let portable = Path::new("data");
+    if portable.join("hikview.db").exists() || portable.join("master.key").exists() {
+        return portable.to_path_buf();
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA")
+        && !appdata.trim().is_empty()
+    {
+        return PathBuf::from(appdata).join("HikView");
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("HikView");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("hikview");
+    }
+
+    portable.to_path_buf()
+}

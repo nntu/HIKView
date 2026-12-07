@@ -8,8 +8,8 @@
 
 | Gate | Scope | Status | Notes |
 |---|---|---|---|
-| **G0 Technical POC** | `eframe`/`glow` + `libmpv` 1/4/9/16 RTSP, HW decode, texture path, clean shutdown, ISAPI discovery/playback seek test | `IN PROGRESS` | Cargo scaffold, `migrations/0001_initial.sql`, `config/example.json`, `examples/media_poc.rs` compiled & unit-tested; pending `brew install mpv` + live NVR/RTSP runtime test |
-| **G1 Core** | Multi-NVR CRUD, test connection, ISAPI discovery, Camera Registry/reconcile, offline Device Tree, SQLite + AES-256-GCM | `NOT RUN` | Blocked on G0 |
+| **G0 Technical POC** | `eframe`/`glow` + `libmpv` 1/4/9/16 RTSP, HW decode, texture path, clean shutdown, ISAPI discovery/playback seek test | `IN PROGRESS` | `media_poc` & `isapi_poc` compiled & unit-tested; `build.ps1` + `libs\libmpv-2.dll` verified on Windows x64 MSVC; pending live NVR/RTSP hardware runtime test |
+| **G1 Core** | Multi-NVR CRUD, test connection, ISAPI discovery, Camera Registry/reconcile, offline Device Tree, SQLite + AES-256-GCM | `PASS (Mock/Unit)` | Implemented `security/`, `storage/` (repositories + DB worker + Backup API), `providers/` (ISAPI Digest/XML + manual), `devices/`, `app.rs`, `ui/`; 19/19 tests pass; live NVR test pending hardware |
 | **G2 Live** | Saved Views CRUD, draft editor 1/4/9/16, drag/drop/swap/resize, stream diff/budget, fullscreen, adaptive Main/Sub, reconnect, diagnostics | `NOT RUN` | Blocked on G1 |
 | **G3 Playback** | Single-camera Playback from Saved View, calendar, 24h DST-aware timeline, ISAPI search/seek, gap/error states, Live ↔ Playback restore | `NOT RUN` | Blocked on G2 |
 | **G4 Release** | 24–72h soak test, network loss / view switch stress, CI Windows/macOS, packaging, license audit, README & benchmarks | `NOT RUN` | Blocked on G3 |
@@ -27,10 +27,10 @@
 - [ ] Baseline benchmarks recorded in [benchmark.md](./benchmark.md)
 
 ### G1: Core
-- [ ] SQLite migrations, `PRAGMA foreign_keys=ON`, WAL mode, single DB worker
-- [ ] AES-256-GCM + `master.key` (Automatic Mode) roundtrip, tamper, wrong/missing key recovery, zero plaintext leaks
-- [ ] Multi-NVR CRUD, connection/auth test, ISAPI discovery, manual channels, identity-preserving reconciliation
-- [ ] Offline-first Device Tree from cached Camera Registry
+- [x] SQLite migrations, `PRAGMA foreign_keys=ON`, WAL mode, single DB worker (`DbWorker` + `Backup`)
+- [x] AES-256-GCM + `master.key` (Automatic Mode) roundtrip, tamper, wrong/missing key recovery, zero plaintext leaks
+- [x] Multi-NVR CRUD, connection/auth test, ISAPI discovery, manual channels, identity-preserving reconciliation
+- [x] Offline-first Device Tree from cached Camera Registry (`src/app.rs`, `src/ui/mod.rs`)
 
 ### G2: Live
 - [ ] Saved Views CRUD, independent draft editor, transaction save, unsaved-change prompts
@@ -53,7 +53,23 @@
 
 ## Gate Report Log
 
-*(Append a report using the template below after each gate or major milestone.)*
+```text
+Gate: G0 + G1 Core (Windows x64 MSVC, offline/fixture verification)
+Status: PASS (code/tests/build; live NVR hardware verification pending)
+Implemented:
+- Windows build script `build.ps1` with `x86_64-pc-windows-msvc` + `libs\libmpv-2.dll` staging & `-Package`
+- ISAPI HTTP Digest (`src/providers/digest.rs`), bounded XML parsers & search pagination (`src/providers/isapi.rs`), manual channel validation (`src/providers/manual.rs`), and `examples/isapi_poc.rs`
+- AES-256-GCM credential encryption & `master.key` Automatic Mode (`src/security/crypto.rs`, `src/security/key_manager.rs`)
+- Transactional SQLite repositories, online Backup API, and `DbWorker` (`src/storage/mod.rs`, `src/storage/repositories.rs`)
+- Multi-NVR `DeviceManager` with generation-guarded discovery & reconciliation (`src/devices/mod.rs`)
+- Offline-first G1 UI (`src/app.rs`, `src/ui/mod.rs`, `src/main.rs`)
+Commands and actual results:
+- `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Check` -> exit 0 (`fmt --check`, `check`, `clippy -D warnings`, `test` 19/19 passed, `build --all-targets --locked` passed)
+Known limitations / risks:
+- Real Hikvision NVR hardware was not present in this environment; `media_poc` multi-stream `hwdec-current` and `isapi_poc` live NVR responses still need on-site hardware verification.
+Next smallest task:
+- Run `.\build.ps1 -RunExample media_poc` and `cargo run --example isapi_poc --target x86_64-pc-windows-msvc` against a real NVR, then start G2 Live View (`views/` + `live/`).
+```
 
 ```text
 Gate:
