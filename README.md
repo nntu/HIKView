@@ -24,8 +24,8 @@ Lightweight Multi-NVR Live & Playback Desktop Viewer for Hikvision devices over 
 > **Note:** Verify exact native library versions and crate bindings during **G0 Technical POC** before locking `Cargo.lock`.
 
 ### 1. Rust Toolchain
-- Install Rust `stable` via [rustup](https://rustup.rs/).
-- `rust-toolchain.toml` will pin the tested toolchain once G0 is scaffolded.
+- Install Rust via [rustup](https://rustup.rs/).
+- [rust-toolchain.toml](./rust-toolchain.toml) pins Rust `1.99.1` with `rustfmt` and `clippy` (on Windows, use target `x86_64-pc-windows-msvc`).
 
 ### 2. Native `libmpv`
 - **macOS (Homebrew):**
@@ -34,8 +34,26 @@ Lightweight Multi-NVR Live & Playback Desktop Viewer for Hikvision devices over 
   ```
   Ensure `libmpv` headers and dynamic library are discoverable by `pkg-config` / linker (e.g., `/opt/homebrew/lib` on Apple Silicon or `/usr/local/lib` on Intel).
 - **Windows (x64):**
-  - Place `libmpv-2.dll` (or `mpv-2.dll`) in `libs/` (matching MSVC/x64 ABI) or pass `-MpvDir <path>` / `$env:MPV_LIB_DIR`.
-  - Run `.\build.ps1 -Check` to format-check, lint, test, and build, or `.\build.ps1 -Release -Package` to stage `dist\windows-x64\`.
+  - `libs/libmpv-2.7z` is included in the repository; [build.ps1](./build.ps1) automatically extracts `libmpv-2.dll` (via `7z` or Windows `tar`) and stages it into `libs/` alongside the built executables and `dist\windows-x64\libs\`.
+  - You can also override the DLL location with `-MpvDir <path>` or `$env:MPV_LIB_DIR`.
+  - Run `.\build.ps1 -Check` to format-check, lint, test, and build, or `.\build.ps1 -Check -Release -Package` to build and package `dist\windows-x64\`.
+  - Run `.\build.ps1 -Run` for the main app or `.\build.ps1 -RunExample media_poc` for the G0 RTSP POC.
+
+---
+
+## Runtime Configuration (`config.ini`)
+
+Place `config.ini` next to `hikview.exe` (automatically staged by `build.ps1`):
+
+```ini
+[logging]
+# Set debug=true to attach/open a Windows console window; debug=false hides the console
+debug=false
+level=hikview=debug,warn
+file=hikview.log
+```
+
+`RUST_LOG` environment variable overrides `level` when set.
 
 ---
 
@@ -69,4 +87,4 @@ See [AGENTS.md](./AGENTS.md) for the full target layout and rules, and:
 
 - Credentials are encrypted with **AES-256-GCM** using an application-managed 256-bit DEK (`master.key` with `0600` / user ACL in Automatic Mode; Argon2id-wrapped DEK in P1 Secure Mode).
 - Runtime databases (`hikview.db`), `master.key`, backups, and logs must never be committed to git or included in release archives.
-- Audit LGPL/GPL obligations of distributed `libmpv` / FFmpeg binaries before `G4 Release`.
+- Audit LGPL/GPL obligations of distributed `libmpv` / FFmpeg binaries before `G4 Release` (see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)).

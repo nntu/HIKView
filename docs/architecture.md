@@ -46,6 +46,7 @@ RTSP (TCP) ──▶ libmpv core (1 per unique active stream)
 ```
 
 - **No app-level `GPU → CPU → GPU` copies** or per-frame RGB uploads.
+- **Native library resolution:** `MpvLibrary::load()` resolves `libmpv` from `<exe_dir>/libs/`, `./libs/`, and standard platform paths; OpenGL symbols resolve via `wglGetProcAddress` / `opengl32.dll` on Windows and `dlsym(RTLD_DEFAULT)` on Unix.
 - **Coalesced repaints**: Wake UI only on new frames; skip hidden tiles; resize FBOs only when dimensions change.
 - **Clean shutdown**: Cancel retries/commands → disable callbacks & wait for in-flight callbacks → free GL render context on GL thread → destroy `mpv` core.
 
