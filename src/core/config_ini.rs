@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LoggingIniConfig {
+    pub debug: bool,
     pub level: Option<String>,
     pub file: Option<String>,
 }
@@ -33,6 +34,11 @@ pub fn parse_logging_ini(content: &str) -> LoggingIniConfig {
                 continue;
             }
             match key.as_str() {
+                "debug" => {
+                    cfg.debug = val.eq_ignore_ascii_case("true")
+                        || val == "1"
+                        || val.eq_ignore_ascii_case("yes");
+                }
                 "level" | "rust_log" => cfg.level = Some(val),
                 "file" | "log_file" => cfg.file = Some(val),
                 _ => {}
@@ -73,6 +79,7 @@ mod tests {
         let ini = r#"
 # HikView runtime config
 [logging]
+debug = true
 level = hikview=debug,warn ; verbose hikview logs
 file = hikview.log
 
@@ -80,6 +87,7 @@ file = hikview.log
 level = ignore_me
 "#;
         let cfg = parse_logging_ini(ini);
+        assert!(cfg.debug);
         assert_eq!(cfg.level.as_deref(), Some("hikview=debug,warn"));
         assert_eq!(cfg.file.as_deref(), Some("hikview.log"));
     }
