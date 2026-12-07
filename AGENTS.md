@@ -7,6 +7,7 @@
 - `.agents/rules/01-nvr-and-views.md` — Domain invariants, NVR Management, ISAPI discovery, Camera Registry, reconciliation, Custom View Management & acceptance scenarios (Mục 4, 4A, 4B).
 - `.agents/rules/02-storage-and-security.md` — SQLite storage, migrations, schema, Independent credential storage (Automatic/Secure modes, AES-256-GCM, Argon2id), redaction, TLS & security (Mục 4C, 4D, 8).
 - `.agents/rules/03-media-live-playback.md` — Live View stream lifecycle/budget/backoff, Media/OpenGL/FFI/libmpv safety, Playback search/timeline/seek, Open-source reuse & Benchmarks (Mục 5, 6, 7, 9, 13).
+- `.agents/rules/04-changelog.md` — Quy tắc bắt buộc lưu trữ changelog theo ngày tại `changelog/<YYYY-MM-DD>.md` sau mỗi lần cập nhật mới.
 - `docs/architecture.md` — Kiến trúc module, luồng dữ liệu, mô hình thread & GL context.
 - `docs/decisions.md` — Architecture Decision Records (ADR).
 - `docs/progress.md` — Theo dõi Delivery Gates (G0–G4) và báo cáo tiến độ.
