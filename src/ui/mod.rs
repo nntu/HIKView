@@ -246,6 +246,8 @@ impl HikViewApp {
                     status_pill(ui, &format!("v{APP_VERSION}"), STATUS_MUTED);
                     let (mode_label, mode_color) = if self.show_about {
                         ("ABOUT", ACCENT_BLUE)
+                    } else if self.nvr_form.is_some() {
+                        ("NVR CONFIG", ACCENT_BLUE)
                     } else if self.playback_camera_id.is_some() {
                         ("PLAYBACK", STATUS_WARN)
                     } else if self.view_draft.is_some() {
@@ -288,6 +290,10 @@ impl HikViewApp {
                             self.controller.backup_database_now();
                         }
                         if primary_button(ui, "+ Add NVR").clicked() {
+                            self.show_about = false;
+                            self.playback_camera_id = None;
+                            self.playback.stop();
+                            self.view_draft = None;
                             self.nvr_form = Some(NvrFormState::new_blank());
                         }
                         if ui.button("+ New View").clicked() {
@@ -516,6 +522,10 @@ impl HikViewApp {
                                         });
                                     }
                                     if ui.small_button("Edit").clicked() {
+                                        self.show_about = false;
+                                        self.playback_camera_id = None;
+                                        self.playback.stop();
+                                        self.view_draft = None;
                                         self.nvr_form = Some(NvrFormState::from_device(dev));
                                     }
                                     if ui.small_button("Del").clicked() {
@@ -1025,7 +1035,6 @@ impl HikViewApp {
     }
 
     fn render_dialogs(&mut self, ctx: &egui::Context) {
-        self.render_nvr_dialog(ctx);
         self.render_manual_cam_dialog(ctx);
         self.render_alias_dialog(ctx);
         self.render_settings_dialog(ctx);
@@ -1108,123 +1117,332 @@ impl HikViewApp {
         }
     }
 
-    fn render_nvr_dialog(&mut self, ctx: &egui::Context) {
+    fn render_nvr_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        cameras: &HashMap<Uuid, Camera>,
+    ) {
         let Some(mut form) = self.nvr_form.take() else {
             return;
         };
         let mut keep_open = true;
         let title = if form.editing_id.is_some() {
-            "Edit NVR"
+            format!("Edit NVR — {}", form.name)
         } else {
-            "Add NVR"
+            "Add New NVR".to_string()
         };
 
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                egui::Grid::new("nvr_form_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("Name:");
-                        ui.text_edit_singleline(&mut form.name);
-                        ui.end_row();
+        ui.horizontal(|ui| {
+            if ui.button("← Back").clicked() {
+                keep_open = false;
+            }
+            ui.label(egui::RichText::new(&title).size(16.0).strong());
+            status_pill(ui, "NVR CONFIG", ACCENT_BLUE);
+        });
+        ui.add_space(8.0);
 
-                        ui.label("Host / IP:");
-                        ui.text_edit_singleline(&mut form.host);
-                        ui.end_row();
-
-                        ui.label("Scheme:");
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut form.scheme, HttpScheme::Http, "HTTP");
-                            ui.radio_value(&mut form.scheme, HttpScheme::Https, "HTTPS");
-                        });
-                        ui.end_row();
-
-                        ui.label("HTTP Port:");
-                        ui.text_edit_singleline(&mut form.http_port);
-                        ui.end_row();
-
-                        ui.label("RTSP Port:");
-                        ui.text_edit_singleline(&mut form.rtsp_port);
-                        ui.end_row();
-
-                        ui.label("Username:");
-                        ui.text_edit_singleline(&mut form.username);
-                        ui.end_row();
-
-                        ui.label("Password:");
-                        ui.add(egui::TextEdit::singleline(&mut form.password).password(true));
-                        ui.end_row();
-                    });
-
-                if form.editing_id.is_some() {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // Card 1: Connection & Credentials
+            egui::Frame::NONE
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(
-                            "Leave password blank to keep existing encrypted credential.",
-                        )
-                        .size(11.0)
-                        .color(TEXT_MUTED),
+                        egui::RichText::new("CONNECTION & CREDENTIALS")
+                            .size(11.5)
+                            .strong()
+                            .color(TEXT_MUTED),
                     );
-                }
+                    ui.add_space(8.0);
 
-                if let Some(err) = &form.local_error {
-                    ui.colored_label(STATUS_ERR, err);
-                }
+                    egui::Grid::new("nvr_page_form_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("Name:");
+                            ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(280.0));
+                            ui.end_row();
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Test Connection").clicked() {
-                        match form.http_port.trim().parse::<u16>() {
-                            Ok(port) if port > 0 => {
-                                self.controller.test_unsaved(
-                                    form.scheme,
-                                    form.host.clone(),
-                                    port,
-                                    form.username.clone(),
-                                    SecretString::from(form.password.clone()),
-                                    ctx,
-                                );
-                            }
-                            _ => form.local_error = Some("Invalid HTTP port".to_string()),
-                        }
+                            ui.label("Host / IP:");
+                            ui.add(egui::TextEdit::singleline(&mut form.host).desired_width(280.0));
+                            ui.end_row();
+
+                            ui.label("Scheme:");
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut form.scheme, HttpScheme::Http, "HTTP");
+                                ui.radio_value(&mut form.scheme, HttpScheme::Https, "HTTPS");
+                            });
+                            ui.end_row();
+
+                            ui.label("HTTP Port:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.http_port)
+                                    .desired_width(100.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("RTSP Port:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.rtsp_port)
+                                    .desired_width(100.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Username:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.username).desired_width(220.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Password:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.password)
+                                    .password(true)
+                                    .desired_width(220.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Enabled:");
+                            ui.checkbox(&mut form.enabled, "Allow live/playback connections");
+                            ui.end_row();
+                        });
+
+                    if form.editing_id.is_some() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Leave password blank to keep existing encrypted credential.",
+                            )
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                        );
                     }
 
-                    if primary_button(ui, "Save").clicked() {
-                        let http_port = form.http_port.trim().parse::<u16>().unwrap_or(0);
-                        let rtsp_port = form.rtsp_port.trim().parse::<u16>().unwrap_or(0);
-                        let password = if form.password.is_empty() {
-                            None
+                    if let Some(err) = &form.local_error {
+                        ui.add_space(4.0);
+                        ui.colored_label(STATUS_ERR, err);
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Test Connection").clicked() {
+                            form.local_error = None;
+                            match form.http_port.trim().parse::<u16>() {
+                                Ok(port) if port > 0 => {
+                                    self.controller.test_unsaved(
+                                        form.scheme,
+                                        form.host.clone(),
+                                        port,
+                                        form.username.clone(),
+                                        SecretString::from(form.password.clone()),
+                                        ctx,
+                                    );
+                                }
+                                _ => form.local_error = Some("Invalid HTTP port".to_string()),
+                            }
+                        }
+
+                        if primary_button(ui, "Save NVR").clicked() {
+                            form.local_error = None;
+                            let http_port = form.http_port.trim().parse::<u16>().unwrap_or(0);
+                            let rtsp_port = form.rtsp_port.trim().parse::<u16>().unwrap_or(0);
+                            let password = if form.password.is_empty() {
+                                None
+                            } else {
+                                Some(SecretString::from(form.password.clone()))
+                            };
+                            let dev_id = form.editing_id.unwrap_or_else(Uuid::new_v4);
+                            let upsert = DeviceUpsert {
+                                id: dev_id,
+                                name: form.name.clone(),
+                                host: form.host.clone(),
+                                http_scheme: form.scheme,
+                                http_port,
+                                rtsp_port,
+                                username: form.username.clone(),
+                                password,
+                                enabled: form.enabled,
+                            };
+                            match upsert.validate() {
+                                Ok(()) => {
+                                    form.editing_id = Some(dev_id);
+                                    form.password.clear();
+                                    self.controller.save_device(upsert, ctx);
+                                }
+                                Err(e) => form.local_error = Some(e.to_string()),
+                            }
+                        }
+
+                        if ui.button("Save & Discover Cameras").clicked() {
+                            form.local_error = None;
+                            let http_port = form.http_port.trim().parse::<u16>().unwrap_or(0);
+                            let rtsp_port = form.rtsp_port.trim().parse::<u16>().unwrap_or(0);
+                            let password = if form.password.is_empty() {
+                                None
+                            } else {
+                                Some(SecretString::from(form.password.clone()))
+                            };
+                            let dev_id = form.editing_id.unwrap_or_else(Uuid::new_v4);
+                            let upsert = DeviceUpsert {
+                                id: dev_id,
+                                name: form.name.clone(),
+                                host: form.host.clone(),
+                                http_scheme: form.scheme,
+                                http_port,
+                                rtsp_port,
+                                username: form.username.clone(),
+                                password,
+                                enabled: form.enabled,
+                            };
+                            match upsert.validate() {
+                                Ok(()) => {
+                                    form.editing_id = Some(dev_id);
+                                    form.password.clear();
+                                    self.controller.save_device(upsert, ctx);
+                                    self.controller.discover_device(dev_id, ctx);
+                                }
+                                Err(e) => form.local_error = Some(e.to_string()),
+                            }
+                        }
+
+                        if ui.button("Close").clicked() {
+                            keep_open = false;
+                        }
+                    });
+                });
+
+            ui.add_space(10.0);
+
+            // Card 2: Camera Inventory for this NVR
+            egui::Frame::NONE
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    if let Some(dev_id) = form.editing_id {
+                        let mut dev_cams: Vec<&Camera> = cameras
+                            .values()
+                            .filter(|c| c.device_id == dev_id)
+                            .collect();
+                        dev_cams.sort_by(|a, b| {
+                            let na = a.channel_id.parse::<u64>().unwrap_or(u64::MAX);
+                            let nb = b.channel_id.parse::<u64>().unwrap_or(u64::MAX);
+                            na.cmp(&nb).then_with(|| a.channel_id.cmp(&b.channel_id))
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "CAMERA INVENTORY ({})",
+                                    dev_cams.len()
+                                ))
+                                .size(11.5)
+                                .strong()
+                                .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("+ Manual Camera").clicked() {
+                                        self.manual_form = Some(ManualCamFormState {
+                                            device_id: dev_id,
+                                            device_name: form.name.clone(),
+                                            channel_id: String::new(),
+                                            name: String::new(),
+                                            main_stream_id: String::new(),
+                                            sub_stream_id: String::new(),
+                                            local_error: None,
+                                        });
+                                    }
+                                    if primary_button(ui, "Discover / Refresh Cameras").clicked() {
+                                        self.controller.discover_device(dev_id, ctx);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+
+                        if dev_cams.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "No cameras in registry for this NVR yet. Click 'Discover / Refresh Cameras' or '+ Manual Camera'.",
+                                )
+                                .color(TEXT_MUTED),
+                            );
                         } else {
-                            Some(SecretString::from(form.password.clone()))
-                        };
+                            egui::Grid::new("nvr_camera_list_grid")
+                                .num_columns(7)
+                                .striped(true)
+                                .spacing([14.0, 6.0])
+                                .show(ui, |ui| {
+                                    for h in [
+                                        "CH", "Name / Alias", "Main", "Sub", "Source", "Status",
+                                        "Actions",
+                                    ] {
+                                        ui.label(
+                                            egui::RichText::new(h)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                    ui.end_row();
 
-                        let upsert = DeviceUpsert {
-                            id: form.editing_id.unwrap_or_else(Uuid::new_v4),
-                            name: form.name.clone(),
-                            host: form.host.clone(),
-                            http_scheme: form.scheme,
-                            http_port,
-                            rtsp_port,
-                            username: form.username.clone(),
-                            password,
-                            enabled: form.enabled,
-                        };
-                        match upsert.validate() {
-                            Ok(()) => {
-                                self.controller.save_device(upsert, ctx);
-                                keep_open = false;
-                            }
-                            Err(e) => form.local_error = Some(e.to_string()),
+                                    for cam in dev_cams {
+                                        ui.label(egui::RichText::new(&cam.channel_id).strong());
+                                        ui.label(cam.display_name());
+                                        ui.label(
+                                            cam.main_stream_id.as_deref().unwrap_or("-"),
+                                        );
+                                        ui.label(
+                                            cam.sub_stream_id.as_deref().unwrap_or("-"),
+                                        );
+                                        ui.label(cam.source.as_str());
+                                        let (st_label, st_color) = match cam.availability {
+                                            Availability::Available => ("Available", STATUS_OK),
+                                            Availability::Unavailable => {
+                                                ("Unavailable", STATUS_WARN)
+                                            }
+                                            Availability::Unknown => ("Unknown", STATUS_MUTED),
+                                        };
+                                        status_pill(ui, st_label, st_color);
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("Alias").clicked() {
+                                                self.alias_form = Some((
+                                                    cam.id,
+                                                    cam.name.clone(),
+                                                    cam.alias.clone().unwrap_or_default(),
+                                                ));
+                                            }
+                                            if ui.small_button("Play").clicked() {
+                                                let devs =
+                                                    Arc::clone(&self.controller.devices_by_id);
+                                                let cams =
+                                                    Arc::clone(&self.controller.cameras_by_id);
+                                                keep_open = false;
+                                                self.enter_playback(
+                                                    cam.id, &devs, &cams, ctx, false,
+                                                );
+                                            }
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
                         }
-                    }
-
-                    if ui.button("Cancel").clicked() {
-                        keep_open = false;
+                    } else {
+                        ui.label(
+                            egui::RichText::new(
+                                "Save the NVR first (or click 'Save & Discover Cameras') to list and manage its cameras here.",
+                            )
+                            .color(TEXT_MUTED),
+                        );
                     }
                 });
-            });
+        });
 
         if keep_open {
             self.nvr_form = Some(form);
@@ -1740,6 +1958,8 @@ impl eframe::App for HikViewApp {
             .show(ui, |ui| {
                 if self.show_about {
                     self.render_about_page(ui);
+                } else if self.nvr_form.is_some() {
+                    self.render_nvr_page(ui, &ctx, &cameras);
                 } else if let Some(cam_id) = self.playback_camera_id {
                     self.render_playback_panel(ui, &ctx, frame, cam_id, &devices, &cameras);
                 } else if self.view_draft.is_some() {
@@ -1773,15 +1993,6 @@ impl HikViewApp {
             .inner_margin(Margin::same(24))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let toggle_label = if self.sidebar_visible { "◀" } else { "▶" };
-                    let toggle_tip = if self.sidebar_visible {
-                        "Hide left sidebar (Ctrl+B)"
-                    } else {
-                        "Show left sidebar (Ctrl+B)"
-                    };
-                    if ui.button(toggle_label).on_hover_text(toggle_tip).clicked() {
-                        self.sidebar_visible = !self.sidebar_visible;
-                    }
                     if let Some(tex) = &self.logo_tex {
                         ui.image(egui::load::SizedTexture::new(
                             tex.id(),
