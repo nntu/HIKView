@@ -263,6 +263,11 @@ try {
         Write-Warn "libmpv-2.dll / mpv-2.dll not found. Build succeeded, but runtime launch requires libmpv-2.dll (or mpv-2.dll) next to the .exe or on PATH (see README.md)."
     }
 
+    $configIniPath = Join-Path $repoRoot "config.ini"
+    if ((Test-Path -LiteralPath $configIniPath -PathType Leaf) -and (Test-Path -LiteralPath $outDir -PathType Container)) {
+        Copy-Item -LiteralPath $configIniPath -Destination (Join-Path $outDir "config.ini") -Force
+    }
+
     if ($Package) {
         $stageDir = if ([string]::IsNullOrWhiteSpace($DistDir)) {
             Join-Path $repoRoot "dist\windows-x64"
@@ -295,6 +300,10 @@ try {
         $readmePath = Join-Path $repoRoot "README.md"
         if (Test-Path -LiteralPath $readmePath -PathType Leaf) {
             Copy-Item -LiteralPath $readmePath -Destination (Join-Path $stageDir "README.md") -Force
+        }
+
+        if (Test-Path -LiteralPath $configIniPath -PathType Leaf) {
+            Copy-Item -LiteralPath $configIniPath -Destination (Join-Path $stageDir "config.ini") -Force
         }
 
         $exampleCfg = Join-Path $repoRoot "config\example.json"

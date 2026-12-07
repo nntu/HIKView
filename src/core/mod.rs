@@ -2,6 +2,7 @@
 //!
 //! This module MUST remain independent of UI, FFI, and network crates.
 
+pub mod config_ini;
 pub mod export;
 
 use std::collections::HashSet;
