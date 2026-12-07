@@ -8,7 +8,10 @@ use eframe::egui;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
-use crate::core::{Camera, Device, RtspTransport, percent_encode_userinfo, redact_url_userinfo};
+use crate::core::{
+    Camera, Device, RtspTransport, format_host_authority, percent_encode_userinfo,
+    redact_url_userinfo,
+};
 use crate::media::mpv::{MpvCore, MpvEndFileEvent, MpvLibrary, MpvRenderContext};
 use crate::media::renderer::GlVideoTile;
 use crate::playback::timeline::{LocalDayWindow, SeekResolution};
@@ -168,6 +171,11 @@ impl PlaybackManager {
         }
     }
 
+    pub fn has_due_seek(&self) -> bool {
+        self.pending_seek
+            .is_some_and(|(_, ready_at, _)| Instant::now() >= ready_at)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn tick_and_render(
         &mut self,
@@ -181,15 +189,18 @@ impl PlaybackManager {
         view_w: i32,
         view_h: i32,
     ) {
-        if let Some((target_utc, ready_at, seek_gen)) = self.pending_seek
-            && Instant::now() >= ready_at
-        {
-            self.pending_seek = None;
-            if seek_gen == self.seek_generation
-                && let (Some(win), Some(dev), Some(cam), Some(pw)) =
-                    (window, device, camera, password)
-            {
-                self.execute_seek(ctx, frame, win, dev, cam, pw, target_utc, rtsp_transport);
+        if let Some((target_utc, ready_at, seek_gen)) = self.pending_seek {
+            let now = Instant::now();
+            if now >= ready_at {
+                self.pending_seek = None;
+                if seek_gen == self.seek_generation
+                    && let (Some(win), Some(dev), Some(cam), Some(pw)) =
+                        (window, device, camera, password)
+                {
+                    self.execute_seek(ctx, frame, win, dev, cam, pw, target_utc, rtsp_transport);
+                }
+            } else {
+                ctx.request_repaint_after(ready_at.saturating_duration_since(now));
             }
         }
 
@@ -363,11 +374,7 @@ pub fn build_playback_rtsp_url(
             .unwrap_or_else(|| format!("{}01", camera.channel_id))
     };
 
-    let host_part = if device.host.contains(':') && !device.host.starts_with('[') {
-        format!("[{}]", device.host)
-    } else {
-        device.host.clone()
-    };
+    let host_part = format_host_authority(&device.host);
 
     format!(
         "rtsp://{user}:{pass}@{host_part}:{}/Streaming/tracks/{track_id}?starttime={start_param}&endtime={end_param}",

@@ -87,6 +87,8 @@ pub struct AppController {
     key_path: PathBuf,
     pub key_error: Option<String>,
     pub tree: Vec<DeviceTreeGroup>,
+    pub devices_by_id: Arc<HashMap<Uuid, Device>>,
+    pub cameras_by_id: Arc<HashMap<Uuid, Camera>>,
     pub views: Vec<View>,
     pub settings: AppSettings,
     pub active_view_id: Option<Uuid>,
@@ -162,6 +164,8 @@ impl AppController {
             key_path,
             key_error,
             tree: Vec::new(),
+            devices_by_id: Arc::new(HashMap::new()),
+            cameras_by_id: Arc::new(HashMap::new()),
             views: Vec::new(),
             settings: AppSettings::default(),
             active_view_id: None,
@@ -209,7 +213,21 @@ impl AppController {
             self.views = views;
             self.settings = settings;
             self.live_dirty = self.active_view_id.is_some();
+            self.rebuild_lookup_caches();
         }
+    }
+
+    fn rebuild_lookup_caches(&mut self) {
+        let mut devs = HashMap::with_capacity(self.tree.len());
+        let mut cams = HashMap::new();
+        for group in &self.tree {
+            devs.insert(group.device.id, group.device.clone());
+            for cam in &group.cameras {
+                cams.insert(cam.id, cam.clone());
+            }
+        }
+        self.devices_by_id = Arc::new(devs);
+        self.cameras_by_id = Arc::new(cams);
     }
 
     pub fn active_view(&self) -> Option<&View> {
@@ -341,6 +359,7 @@ impl AppController {
             match ev {
                 AppEvent::TreeLoaded(tree) => {
                     self.tree = tree;
+                    self.rebuild_lookup_caches();
                     self.live_dirty = true;
                 }
                 AppEvent::ViewsLoaded {

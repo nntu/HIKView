@@ -14,6 +14,7 @@ use secrecy::SecretString;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::core::format_host_authority;
 use crate::providers::digest::DigestChallenge;
 
 const MAX_XML_BYTES: usize = 4 * 1024 * 1024;
@@ -105,11 +106,7 @@ impl IsapiEndpoint {
     }
 
     pub fn base_url(&self) -> String {
-        let host_part = if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
+        let host_part = format_host_authority(&self.host);
         format!("{}://{}:{}", self.scheme.as_str(), host_part, self.port)
     }
 }

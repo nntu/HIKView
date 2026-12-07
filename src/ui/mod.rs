@@ -3,6 +3,7 @@
 pub mod theme;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{Datelike, Local, NaiveDate};
@@ -538,8 +539,10 @@ impl HikViewApp {
                                                     ));
                                                 }
                                                 if !in_editor && ui.small_button("Play").clicked() {
-                                                    let (devs, cams) =
-                                                        self.controller.devices_and_cameras_maps();
+                                                    let devs =
+                                                        Arc::clone(&self.controller.devices_by_id);
+                                                    let cams =
+                                                        Arc::clone(&self.controller.cameras_by_id);
                                                     self.enter_playback(
                                                         cam.id, &devs, &cams, ctx, false,
                                                     );
@@ -821,7 +824,7 @@ impl HikViewApp {
         let tile_h = ((avail.y - 48.0 - (cols as f32) * 6.0) / cols as f32).max(100.0);
         let due_reconnect = self
             .live
-            .tick_and_render(frame, tile_w as i32, tile_h as i32);
+            .tick_and_render(ctx, frame, tile_w as i32, tile_h as i32);
         if !due_reconnect.is_empty() {
             self.controller.live_dirty = true;
         }
@@ -1393,7 +1396,11 @@ impl HikViewApp {
     ) {
         let cam = cameras.get(&cam_id);
         let dev = cam.and_then(|c| devices.get(&c.device_id));
-        let pw = dev.and_then(|d| self.controller.decrypt_password_for_device(d.id));
+        let pw = if self.playback.has_due_seek() {
+            dev.and_then(|d| self.controller.decrypt_password_for_device(d.id))
+        } else {
+            None
+        };
         let window = LocalDayWindow::from_date_and_tz(self.playback_date, &Local);
 
         ui.horizontal(|ui| {
@@ -1651,7 +1658,8 @@ impl eframe::App for HikViewApp {
         self.render_sidebar(ui, &ctx);
         self.render_dialogs(&ctx);
 
-        let (devices, cameras) = self.controller.devices_and_cameras_maps();
+        let devices = Arc::clone(&self.controller.devices_by_id);
+        let cameras = Arc::clone(&self.controller.cameras_by_id);
 
         if let Some(outcome) = self.controller.latest_playback_search.take() {
             match outcome.result {

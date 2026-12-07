@@ -388,6 +388,16 @@ pub enum DeviceReachability {
     Offline,
 }
 
+/// Formats a host/IP for URI authorities, wrapping bare IPv6 addresses in brackets.
+pub fn format_host_authority(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Redacts `username:password@` userinfo from URLs before logging or displaying errors.
 pub fn redact_url_userinfo(input: &str) -> String {
     let Some(scheme_end) = input.find("://") else {

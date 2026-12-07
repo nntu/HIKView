@@ -9,8 +9,8 @@ use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
 use crate::core::{
-    Availability, Camera, Device, ResolvedQuality, RtspTransport, View, percent_encode_userinfo,
-    redact_url_userinfo,
+    Availability, Camera, Device, ResolvedQuality, RtspTransport, View, format_host_authority,
+    percent_encode_userinfo, redact_url_userinfo,
 };
 use crate::live::reconnect::{StreamHealthTracker, StreamLifecycleState};
 use crate::live::registry::{StreamKey, reconcile_desired_streams};
@@ -42,6 +42,7 @@ pub struct LiveManager {
     mpv_lib: Option<Arc<MpvLibrary>>,
     lib_error: Option<String>,
     sessions: HashMap<StreamKey, LiveSession>,
+    retry_attempts: HashMap<StreamKey, u32>,
     slot_statuses: HashMap<u8, SlotStatus>,
     started_at: Instant,
 }
@@ -62,6 +63,7 @@ impl LiveManager {
             mpv_lib,
             lib_error,
             sessions: HashMap::new(),
+            retry_attempts: HashMap::new(),
             slot_statuses: HashMap::new(),
             started_at: Instant::now(),
         }
@@ -185,6 +187,7 @@ impl LiveManager {
         );
 
         for stop_key in plan.to_stop {
+            self.retry_attempts.remove(&stop_key);
             if let Some(session) = self.sessions.remove(&stop_key) {
                 let _ = session.core.stop();
             }
@@ -229,6 +232,7 @@ impl LiveManager {
                 self.slot_statuses
                     .insert(*pos, SlotStatus::Active(open_key.clone()));
             }
+            let prev_attempt = self.retry_attempts.get(&open_key).copied().unwrap_or(0);
             if let Ok(session) = Self::open_session(
                 ctx,
                 frame,
@@ -237,12 +241,14 @@ impl LiveManager {
                 redacted.clone(),
                 owners,
                 rtsp_transport,
+                prev_attempt,
             ) {
                 self.sessions.insert(open_key, session);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_session(
         ctx: &egui::Context,
         frame: &mut eframe::Frame,
@@ -251,6 +257,7 @@ impl LiveManager {
         redacted_url: String,
         owners: BTreeSet<u8>,
         rtsp_transport: RtspTransport,
+        initial_attempt: u32,
     ) -> Result<LiveSession, String> {
         let rtsp_tcp = rtsp_transport == RtspTransport::Tcp;
         let core = MpvCore::new(lib, rtsp_tcp).map_err(|e| e.to_string())?;
@@ -259,13 +266,15 @@ impl LiveManager {
 
         let tile = GlVideoTile::new(frame, 640, 360).map_err(|e| e.to_string())?;
         let mut health = StreamHealthTracker::new();
+        health.attempt = initial_attempt;
         let _gen = health.begin_connect();
 
-        tracing::info!(url = %redacted_url, rtsp_tcp, "opening Live stream");
+        tracing::info!(url = %redacted_url, rtsp_tcp, attempt = initial_attempt, "opening Live stream");
+        let mut next_retry_at = None;
         if let Err(err) = core.load_file(raw_url) {
             tracing::warn!(url = %redacted_url, error = %err, "Live stream loadfile failed");
-            let now_ms = 0;
-            health.on_error(health.generation, false, err.to_string(), now_ms, 0.1);
+            let delay = health.on_error(health.generation, false, err.to_string(), 0, 0.1);
+            next_retry_at = delay.map(|d| Instant::now() + d);
         }
 
         Ok(LiveSession {
@@ -276,13 +285,14 @@ impl LiveManager {
             health,
             redacted_url,
             rtsp_transport,
-            next_retry_at: None,
+            next_retry_at,
         })
     }
 
     /// Renders updated frames into FBOs, polls mpv end/error events, and returns keys due for reconnect.
     pub fn tick_and_render(
         &mut self,
+        ctx: &egui::Context,
         frame: &mut eframe::Frame,
         tile_w: i32,
         tile_h: i32,
@@ -307,6 +317,8 @@ impl LiveManager {
                     0.15,
                 ) {
                     session.next_retry_at = Some(now_inst + delay);
+                    self.retry_attempts
+                        .insert(key.clone(), session.health.attempt);
                 }
             }
 
@@ -324,6 +336,8 @@ impl LiveManager {
                     );
                     if let Some(d) = delay {
                         session.next_retry_at = Some(now_inst + d);
+                        self.retry_attempts
+                            .insert(key.clone(), session.health.attempt);
                     }
                 } else {
                     let hwdec = session
@@ -334,19 +348,22 @@ impl LiveManager {
                         .health
                         .on_frame_presented(session.health.generation, now_ms, &hwdec);
                     session.next_retry_at = None;
+                    self.retry_attempts.remove(key);
                 }
             } else {
                 session.health.check_stale(now_ms);
             }
 
-            if let Some(retry_at) = session.next_retry_at
-                && now_inst >= retry_at
-            {
-                session.next_retry_at = None;
-                let _ = session.rtsp_transport;
-                let _ = session.health.begin_connect();
-                tracing::info!(url = %session.redacted_url, "reconnecting Live stream");
-                due_reconnect.push(key.clone());
+            if let Some(retry_at) = session.next_retry_at {
+                if now_inst >= retry_at {
+                    session.next_retry_at = None;
+                    let _ = session.rtsp_transport;
+                    let _ = session.health.begin_connect();
+                    tracing::info!(url = %session.redacted_url, "reconnecting Live stream");
+                    due_reconnect.push(key.clone());
+                } else {
+                    ctx.request_repaint_after(retry_at.saturating_duration_since(now_inst));
+                }
             }
         }
 
@@ -362,6 +379,7 @@ impl LiveManager {
         for (_, session) in self.sessions.drain() {
             let _ = session.core.stop();
         }
+        self.retry_attempts.clear();
         self.slot_statuses.clear();
     }
 }
@@ -392,11 +410,7 @@ pub fn build_rtsp_url(
 
     let user = percent_encode_userinfo(&device.username);
     let pass = percent_encode_userinfo(password.expose_secret());
-    let host_part = if device.host.contains(':') && !device.host.starts_with('[') {
-        format!("[{}]", device.host)
-    } else {
-        device.host.clone()
-    };
+    let host_part = format_host_authority(&device.host);
 
     format!(
         "rtsp://{user}:{pass}@{host_part}:{}/Streaming/channels/{stream_id}",
