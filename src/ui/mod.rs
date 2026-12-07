@@ -112,6 +112,7 @@ pub struct HikViewApp {
     pending_shrink_confirm: Option<(GridLayout, usize)>,
     pending_delete_view: Option<(Uuid, String)>,
     show_about: bool,
+    sidebar_visible: bool,
     logo_tex: Option<egui::TextureHandle>,
     theme_applied: bool,
 }
@@ -137,6 +138,7 @@ impl HikViewApp {
             pending_shrink_confirm: None,
             pending_delete_view: None,
             show_about: false,
+            sidebar_visible: true,
             logo_tex: None,
             theme_applied: false,
         }
@@ -220,6 +222,15 @@ impl HikViewApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let toggle_label = if self.sidebar_visible { "◀" } else { "▶" };
+                    let toggle_tip = if self.sidebar_visible {
+                        "Hide left sidebar (Ctrl+B)"
+                    } else {
+                        "Show left sidebar (Ctrl+B)"
+                    };
+                    if ui.button(toggle_label).on_hover_text(toggle_tip).clicked() {
+                        self.sidebar_visible = !self.sidebar_visible;
+                    }
                     if let Some(tex) = &self.logo_tex {
                         ui.image(egui::load::SizedTexture::new(
                             tex.id(),
@@ -1683,7 +1694,13 @@ impl eframe::App for HikViewApp {
                 });
             });
 
-        self.render_sidebar(ui, &ctx);
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::B)) {
+            self.sidebar_visible = !self.sidebar_visible;
+        }
+
+        if self.sidebar_visible {
+            self.render_sidebar(ui, &ctx);
+        }
         self.render_dialogs(&ctx);
 
         let devices = Arc::clone(&self.controller.devices_by_id);
@@ -1756,6 +1773,15 @@ impl HikViewApp {
             .inner_margin(Margin::same(24))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let toggle_label = if self.sidebar_visible { "◀" } else { "▶" };
+                    let toggle_tip = if self.sidebar_visible {
+                        "Hide left sidebar (Ctrl+B)"
+                    } else {
+                        "Show left sidebar (Ctrl+B)"
+                    };
+                    if ui.button(toggle_label).on_hover_text(toggle_tip).clicked() {
+                        self.sidebar_visible = !self.sidebar_visible;
+                    }
                     if let Some(tex) = &self.logo_tex {
                         ui.image(egui::load::SizedTexture::new(
                             tex.id(),
