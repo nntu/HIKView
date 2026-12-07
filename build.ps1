@@ -22,6 +22,10 @@
     Stage built executables, config/example.json, README.md, and libmpv DLL (if found)
     into DistDir (default: dist\windows-x64).
 
+.PARAMETER Sign
+    Sign built Windows executables with a local self-signed Code Signing certificate
+    (creates one automatically if missing) and stage the public .cer + install-cert.ps1.
+
 .PARAMETER Clean
     Run cargo clean before building.
 
@@ -62,6 +66,7 @@ param(
     [switch]$Check,
     [switch]$Test,
     [switch]$Package,
+    [switch]$Sign,
     [switch]$Clean,
     [switch]$Run,
     [string]$RunExample = "",
@@ -387,6 +392,39 @@ try {
         }
 
         Write-Host "  Packaged files in $stageDir" -ForegroundColor Green
+    }
+
+    if ($Sign) {
+        $signScript = Join-Path $repoRoot "scripts\sign-windows.ps1"
+        if (-not (Test-Path -LiteralPath $signScript -PathType Leaf)) {
+            throw "Sign script not found: $signScript"
+        }
+
+        $filesToSign = New-Object System.Collections.Generic.List[string]
+        $outMainExe = Join-Path $outDir "hikview.exe"
+        if (Test-Path -LiteralPath $outMainExe -PathType Leaf) { $filesToSign.Add($outMainExe) }
+        $outPocExe = Join-Path $examplesOutDir "media_poc.exe"
+        if (Test-Path -LiteralPath $outPocExe -PathType Leaf) { $filesToSign.Add($outPocExe) }
+
+        $cerOut = ""
+        if ($Package) {
+            $stageDir = if ([string]::IsNullOrWhiteSpace($DistDir)) {
+                Join-Path $repoRoot "dist\windows-x64"
+            }
+            else {
+                $DistDir
+            }
+            $distMain = Join-Path $stageDir "hikview.exe"
+            if (Test-Path -LiteralPath $distMain -PathType Leaf) { $filesToSign.Add($distMain) }
+            $distPoc = Join-Path $stageDir "media_poc.exe"
+            if (Test-Path -LiteralPath $distPoc -PathType Leaf) { $filesToSign.Add($distPoc) }
+            $cerOut = Join-Path $stageDir "HikView-SelfSign.cer"
+        }
+
+        & $signScript -Files $filesToSign.ToArray() -PublicCerOut $cerOut
+        if ($LASTEXITCODE -ne 0) {
+            throw "Code signing failed (exit code $LASTEXITCODE)"
+        }
     }
 
     if ($Run) {

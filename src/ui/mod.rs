@@ -4,6 +4,7 @@ pub mod theme;
 
 const APP_VERSION: &str = env!("HIKVIEW_FULL_VERSION");
 const BUILD_NUMBER: &str = env!("HIKVIEW_BUILD_NUMBER");
+const LOGO_PNG: &[u8] = include_bytes!("../../assets/logo.png");
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -111,6 +112,7 @@ pub struct HikViewApp {
     pending_shrink_confirm: Option<(GridLayout, usize)>,
     pending_delete_view: Option<(Uuid, String)>,
     show_about: bool,
+    logo_tex: Option<egui::TextureHandle>,
     theme_applied: bool,
 }
 
@@ -135,6 +137,7 @@ impl HikViewApp {
             pending_shrink_confirm: None,
             pending_delete_view: None,
             show_about: false,
+            logo_tex: None,
             theme_applied: false,
         }
     }
@@ -217,6 +220,12 @@ impl HikViewApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if let Some(tex) = &self.logo_tex {
+                        ui.image(egui::load::SizedTexture::new(
+                            tex.id(),
+                            egui::vec2(22.0, 22.0),
+                        ));
+                    }
                     ui.label(
                         egui::RichText::new("HIKVIEW")
                             .size(16.0)
@@ -1621,6 +1630,14 @@ impl eframe::App for HikViewApp {
         let ctx = ui.ctx().clone();
         if !self.theme_applied {
             theme::apply_surveillance_theme(&ctx);
+            if let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO_PNG) {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                self.logo_tex =
+                    Some(ctx.load_texture("hikview_logo", img, egui::TextureOptions::LINEAR));
+            }
             self.theme_applied = true;
         }
 
@@ -1739,22 +1756,32 @@ impl HikViewApp {
             .inner_margin(Margin::same(24))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("HikView")
-                            .size(22.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    status_pill(ui, &format!("v{APP_VERSION}"), ACCENT_BLUE);
-                    status_pill(ui, &format!("Build #{BUILD_NUMBER}"), STATUS_OK);
+                    if let Some(tex) = &self.logo_tex {
+                        ui.image(egui::load::SizedTexture::new(
+                            tex.id(),
+                            egui::vec2(56.0, 56.0),
+                        ));
+                        ui.add_space(8.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("HikView")
+                                    .size(22.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            status_pill(ui, &format!("v{APP_VERSION}"), ACCENT_BLUE);
+                            status_pill(ui, &format!("Build #{BUILD_NUMBER}"), STATUS_OK);
+                        });
+                        ui.label(
+                            egui::RichText::new(
+                                "Lightweight Multi-NVR Live & Playback Desktop Viewer for Hikvision devices",
+                            )
+                            .color(TEXT_MUTED),
+                        );
+                    });
                 });
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Lightweight Multi-NVR Live & Playback Desktop Viewer for Hikvision devices",
-                    )
-                    .color(TEXT_MUTED),
-                );
                 ui.add_space(16.0);
                 ui.separator();
                 ui.add_space(12.0);

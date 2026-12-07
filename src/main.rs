@@ -161,8 +161,13 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo.png")) {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]),
+        viewport,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

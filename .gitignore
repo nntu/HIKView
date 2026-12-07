@@ -1,5 +1,6 @@
 /target
 /dist
+certs/
 libs/*.dll
 libs/*.a
 **/*.rs.bk

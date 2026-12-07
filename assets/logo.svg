@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#161C26"/>
+      <stop offset="100%" stop-color="#0A0D12"/>
+    </linearGradient>
+    <linearGradient id="lensGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2F81F7"/>
+      <stop offset="100%" stop-color="#1A4F9C"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bgGrad)" stroke="#2F81F7" stroke-width="8"/>
+  <!-- 2x2 subtle NVR grid -->
+  <rect x="40" y="40" width="80" height="80" rx="12" fill="#1E2736"/>
+  <rect x="136" y="40" width="80" height="80" rx="12" fill="#1E2736"/>
+  <rect x="40" y="136" width="80" height="80" rx="12" fill="#1E2736"/>
+  <rect x="136" y="136" width="80" height="80" rx="12" fill="#1E2736"/>
+  <!-- Central optical lens -->
+  <circle cx="128" cy="128" r="56" fill="#0F131A" stroke="#2F81F7" stroke-width="8"/>
+  <circle cx="128" cy="128" r="34" fill="url(#lensGrad)"/>
+  <circle cx="128" cy="128" r="14" fill="#0A0D12"/>
+  <circle cx="116" cy="116" r="7" fill="#E6EDF3" opacity="0.85"/>
+  <!-- Live status indicator dot -->
+  <circle cx="196" cy="60" r="12" fill="#2EA043" stroke="#0F131A" stroke-width="4"/>
+</svg>
