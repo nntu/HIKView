@@ -11,7 +11,7 @@
 | **G0 Technical POC** | `eframe`/`glow` + `libmpv` 1/4/9/16 RTSP, HW decode, texture path, clean shutdown, ISAPI discovery/playback seek test | `IN PROGRESS` | `media_poc` & `isapi_poc` compiled & unit-tested; `build.ps1` + `libs\libmpv-2.dll` verified on Windows x64 MSVC; pending live NVR/RTSP hardware runtime test |
 | **G1 Core** | Multi-NVR CRUD, test connection, ISAPI discovery, Camera Registry/reconcile, offline Device Tree, SQLite + AES-256-GCM | `PASS (Mock/Unit)` | Implemented `security/`, `storage/` (repositories + DB worker + Backup API), `providers/` (ISAPI Digest/XML + manual), `devices/`, `app.rs`, `ui/`; 19/19 tests pass; live NVR test pending hardware |
 | **G2 Live** | Saved Views CRUD, draft editor 1/4/9/16, drag/drop/swap/resize, stream diff/budget, fullscreen, adaptive Main/Sub, reconnect, diagnostics | `PASS (Mock/Unit)` | Implemented `views/`, `live/` (`registry`, `reconnect`, `manager`), View Editor + Live Grid UI; 25/25 tests pass; live multi-NVR RTSP runtime test pending hardware |
-| **G3 Playback** | Single-camera Playback from Saved View, calendar, 24h DST-aware timeline, ISAPI search/seek, gap/error states, Live ↔ Playback restore | `NOT RUN` | Blocked on G2 |
+| **G3 Playback** | Single-camera Playback from Saved View, calendar, 24h DST-aware timeline, ISAPI search/seek, gap/error states, Live ↔ Playback restore | `PASS (Mock/Unit)` | Implemented `playback/` (`timeline`, `search` TTL cache, `manager` debounced seek) + Playback UI; 29/29 tests pass; live NVR playback seek pending hardware |
 | **G4 Release** | 24–72h soak test, network loss / view switch stress, CI Windows/macOS, packaging, license audit, README & benchmarks | `NOT RUN` | Blocked on G3 |
 
 ---
@@ -39,10 +39,10 @@
 - [x] Unit & integration tests covering 4B Live acceptance scenarios (`views/`, `live/`, `storage/`)
 
 ### G3: Playback
-- [ ] ISAPI `POST /ISAPI/ContentMgmt/search` with pagination, merge, and `playbackURI` host validation
-- [ ] UTC storage, local-day 24h timeline (23h/25h DST-safe), TTL calendar cache
-- [ ] Debounced latest-wins seek, `NoRecording`/`SearchFailed`/`Gap`/`Ended` states
-- [ ] Live → Playback stops Live streams; Playback → Live restores exact View & slots
+- [x] ISAPI `POST /ISAPI/ContentMgmt/search` with pagination, merge, and `playbackURI` host validation
+- [x] UTC storage, local-day 24h timeline (DST-safe), TTL calendar cache (`CalendarCache`, errors never cached)
+- [x] Debounced latest-wins seek, `NoRecording`/`SearchFailed`/`Gap`/`Ended` states
+- [x] Live → Playback stops Live streams; Playback → Live restores exact View & slots
 
 ### G4: Release
 - [ ] 24–72h soak test passed without continuous RSS/VRAM growth

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use chrono::{Local, NaiveDate};
 use eframe::egui;
 use secrecy::SecretString;
 use tokio::runtime::Runtime;
@@ -14,6 +15,10 @@ use crate::core::{
     AppSettings, Camera, Device, DeviceReachability, DeviceUpsert, HttpScheme, View,
 };
 use crate::devices::{DeviceManager, DeviceTreeGroup};
+use crate::playback::timeline::LocalDayWindow;
+use crate::providers::isapi::{
+    IsapiClient, IsapiEndpoint, IsapiScheme, RecordingSearchRequest, RecordingSegment,
+};
 use crate::providers::manual::ManualChannelSpec;
 use crate::security::crypto::DataEncryptionKey;
 use crate::security::key_manager::{
@@ -44,6 +49,12 @@ pub enum AppEvent {
         device_name: String,
         affected_views: Vec<(Uuid, String)>,
     },
+    PlaybackSearchFinished {
+        camera_id: Uuid,
+        generation: u64,
+        window: LocalDayWindow,
+        result: Result<Vec<RecordingSegment>, String>,
+    },
     StatusMessage(String),
     ErrorMessage(String),
 }
@@ -53,6 +64,14 @@ pub struct PendingDelete {
     pub device_id: Uuid,
     pub device_name: String,
     pub affected_views: Vec<(Uuid, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaybackSearchOutcome {
+    pub camera_id: Uuid,
+    pub generation: u64,
+    pub window: LocalDayWindow,
+    pub result: Result<Vec<RecordingSegment>, String>,
 }
 
 pub struct AppController {
@@ -72,6 +91,7 @@ pub struct AppController {
     pub status_line: String,
     pub last_error: Option<String>,
     pub pending_delete: Option<PendingDelete>,
+    pub latest_playback_search: Option<PlaybackSearchOutcome>,
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
 }
@@ -146,6 +166,7 @@ impl AppController {
             status_line,
             last_error: None,
             pending_delete: None,
+            latest_playback_search: None,
             event_tx,
             event_rx,
         };
@@ -202,6 +223,77 @@ impl AppController {
             }
         }
         (devs, cams)
+    }
+
+    pub fn decrypt_password_for_device(&self, device_id: Uuid) -> Option<SecretString> {
+        let dek = self.dek.clone()?;
+        self.db
+            .execute_blocking(move |conn| repositories::get_device_password(conn, device_id, &dek))
+            .ok()
+    }
+
+    pub fn search_playback_day(
+        &self,
+        device: Device,
+        camera: Camera,
+        date: NaiveDate,
+        generation: u64,
+        ctx: &egui::Context,
+    ) {
+        let Some(window) = LocalDayWindow::from_date_and_tz(date, &Local) else {
+            let _ = self.event_tx.send(AppEvent::ErrorMessage(
+                "Invalid local calendar date".to_string(),
+            ));
+            return;
+        };
+        let Some(password) = self.decrypt_password_for_device(device.id) else {
+            let _ = self.event_tx.send(AppEvent::PlaybackSearchFinished {
+                camera_id: camera.id,
+                generation,
+                window,
+                result: Err("Missing device credentials".to_string()),
+            });
+            return;
+        };
+
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        let track_id = camera
+            .main_stream_id
+            .clone()
+            .unwrap_or_else(|| format!("{}01", camera.channel_id));
+
+        self.runtime.spawn(async move {
+            let scheme = match device.http_scheme {
+                HttpScheme::Http => IsapiScheme::Http,
+                HttpScheme::Https => IsapiScheme::Https,
+            };
+            let result = async {
+                let endpoint = IsapiEndpoint::new(scheme, &device.host, device.http_port)
+                    .map_err(|e| e.to_string())?;
+                let client = IsapiClient::new(endpoint, &device.username, password)
+                    .map_err(|e| e.to_string())?;
+                let res = client
+                    .search_recordings(&RecordingSearchRequest {
+                        track_id,
+                        start_utc: window.start_utc,
+                        end_utc: window.end_utc,
+                        page_size: 50,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>(res.segments)
+            }
+            .await;
+
+            let _ = tx.send(AppEvent::PlaybackSearchFinished {
+                camera_id: camera.id,
+                generation,
+                window,
+                result,
+            });
+            ctx.request_repaint();
+        });
     }
 
     /// Decrypts passwords only for devices currently referenced by the active View.
@@ -295,6 +387,19 @@ impl AppController {
                         device_id,
                         device_name,
                         affected_views,
+                    });
+                }
+                AppEvent::PlaybackSearchFinished {
+                    camera_id,
+                    generation,
+                    window,
+                    result,
+                } => {
+                    self.latest_playback_search = Some(PlaybackSearchOutcome {
+                        camera_id,
+                        generation,
+                        window,
+                        result,
                     });
                 }
                 AppEvent::StatusMessage(msg) => {

@@ -1,7 +1,9 @@
 //! G1 + G2 UI: Offline Device Tree, Saved Views, Draft View Editor, and Live Grid.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
+use chrono::{Local, NaiveDate};
 use eframe::egui;
 use secrecy::SecretString;
 use uuid::Uuid;
@@ -13,6 +15,9 @@ use crate::core::{
 };
 use crate::live::manager::{LiveManager, SlotStatus};
 use crate::live::reconnect::StreamLifecycleState;
+use crate::playback::manager::PlaybackManager;
+use crate::playback::search::{CalendarCache, CalendarCacheKey};
+use crate::playback::timeline::LocalDayWindow;
 use crate::providers::manual::ManualChannelSpec;
 use crate::views::{ViewDraft, ViewError};
 
@@ -80,6 +85,10 @@ struct ManualCamFormState {
 pub struct HikViewApp {
     controller: AppController,
     live: LiveManager,
+    playback: PlaybackManager,
+    calendar_cache: CalendarCache,
+    playback_camera_id: Option<Uuid>,
+    playback_date: NaiveDate,
     tree_filter: String,
     nvr_form: Option<NvrFormState>,
     manual_form: Option<ManualCamFormState>,
@@ -96,6 +105,10 @@ impl HikViewApp {
         Self {
             controller,
             live: LiveManager::new(),
+            playback: PlaybackManager::new(),
+            calendar_cache: CalendarCache::default(),
+            playback_camera_id: None,
+            playback_date: Local::now().date_naive(),
             tree_filter: String::new(),
             nvr_form: None,
             manual_form: None,
@@ -106,6 +119,59 @@ impl HikViewApp {
             pending_shrink_confirm: None,
             pending_delete_view: None,
         }
+    }
+
+    fn enter_playback(
+        &mut self,
+        camera_id: Uuid,
+        devices: &HashMap<Uuid, Device>,
+        cameras: &HashMap<Uuid, Camera>,
+        ctx: &egui::Context,
+        force_refresh: bool,
+    ) {
+        self.live.stop_all();
+        self.view_draft = None;
+        self.fullscreen_slot = None;
+        self.playback_camera_id = Some(camera_id);
+
+        let Some(cam) = cameras.get(&camera_id) else {
+            return;
+        };
+        let Some(dev) = devices.get(&cam.device_id) else {
+            return;
+        };
+        let Some(window) = LocalDayWindow::from_date_and_tz(self.playback_date, &Local) else {
+            return;
+        };
+
+        let search_gen = self.playback.begin_search(camera_id);
+        let tz_offset = Local::now().offset().local_minus_utc();
+        let key = CalendarCacheKey {
+            device_id: dev.id,
+            camera_id: cam.id,
+            date: self.playback_date,
+            tz_offset_secs: tz_offset,
+        };
+
+        if !force_refresh && let Some(cached) = self.calendar_cache.get(&key, Instant::now()) {
+            self.playback
+                .apply_search_results(search_gen, cached.to_vec(), &window);
+            return;
+        }
+
+        self.controller.search_playback_day(
+            dev.clone(),
+            cam.clone(),
+            self.playback_date,
+            search_gen,
+            ctx,
+        );
+    }
+
+    fn exit_playback(&mut self) {
+        self.playback.stop();
+        self.playback_camera_id = None;
+        self.controller.live_dirty = true;
     }
 
     fn switch_to_view(&mut self, view_id: Uuid) {
@@ -285,19 +351,29 @@ impl HikViewApp {
                                         cam.display_name(),
                                         avail
                                     );
-                                    let resp = ui.dnd_drag_source(
-                                        ui.make_persistent_id(("cam_drag", cam.id)),
-                                        DragPayload::Camera(cam.id),
-                                        |ui| ui.selectable_label(false, label),
-                                    );
-                                    if in_editor
-                                        && resp.response.clicked()
-                                        && let (Some(draft), Some(pos)) =
-                                            (&mut self.view_draft, self.selected_slot)
-                                    {
-                                        let _ =
-                                            draft.assign_camera(pos, cam.id, StreamQuality::Auto);
-                                    }
+                                    ui.horizontal(|ui| {
+                                        let resp = ui.dnd_drag_source(
+                                            ui.make_persistent_id(("cam_drag", cam.id)),
+                                            DragPayload::Camera(cam.id),
+                                            |ui| ui.selectable_label(false, label),
+                                        );
+                                        if in_editor
+                                            && resp.response.clicked()
+                                            && let (Some(draft), Some(pos)) =
+                                                (&mut self.view_draft, self.selected_slot)
+                                        {
+                                            let _ = draft.assign_camera(
+                                                pos,
+                                                cam.id,
+                                                StreamQuality::Auto,
+                                            );
+                                        }
+                                        if !in_editor && ui.small_button("Play").clicked() {
+                                            let (devs, cams) =
+                                                self.controller.devices_and_cameras_maps();
+                                            self.enter_playback(cam.id, &devs, &cams, ctx, false);
+                                        }
+                                    });
                                 }
                             });
                     }
@@ -940,8 +1016,35 @@ impl eframe::App for HikViewApp {
 
         let (devices, cameras) = self.controller.devices_and_cameras_maps();
 
+        if let Some(outcome) = self.controller.latest_playback_search.take() {
+            match outcome.result {
+                Ok(segments) => {
+                    if let Some(cam) = cameras.get(&outcome.camera_id) {
+                        let key = CalendarCacheKey {
+                            device_id: cam.device_id,
+                            camera_id: outcome.camera_id,
+                            date: outcome.window.date,
+                            tz_offset_secs: Local::now().offset().local_minus_utc(),
+                        };
+                        self.calendar_cache
+                            .insert_success(key, segments.clone(), Instant::now());
+                    }
+                    self.playback.apply_search_results(
+                        outcome.generation,
+                        segments,
+                        &outcome.window,
+                    );
+                }
+                Err(err) => {
+                    self.playback.apply_search_error(outcome.generation, err);
+                }
+            }
+        }
+
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.view_draft.is_some() {
+            if let Some(cam_id) = self.playback_camera_id {
+                self.render_playback_panel(ui, &ctx, frame, cam_id, &devices, &cameras);
+            } else if self.view_draft.is_some() {
                 self.render_view_editor(ui, &ctx, &cameras);
             } else {
                 self.render_live_grid(ui, &ctx, frame, &devices, &cameras);
@@ -951,5 +1054,133 @@ impl eframe::App for HikViewApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.live.stop_all();
+        self.playback.stop();
+    }
+}
+
+impl HikViewApp {
+    #[allow(clippy::too_many_arguments)]
+    fn render_playback_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+        cam_id: Uuid,
+        devices: &HashMap<Uuid, Device>,
+        cameras: &HashMap<Uuid, Camera>,
+    ) {
+        let cam = cameras.get(&cam_id);
+        let dev = cam.and_then(|c| devices.get(&c.device_id));
+        let pw = dev.and_then(|d| self.controller.decrypt_password_for_device(d.id));
+        let window = LocalDayWindow::from_date_and_tz(self.playback_date, &Local);
+
+        ui.horizontal(|ui| {
+            if ui.button("< Back to Live").clicked() {
+                self.exit_playback();
+                return;
+            }
+            let title = cam
+                .map(|c| format!("Playback: ch {} - {}", c.channel_id, c.display_name()))
+                .unwrap_or_else(|| "Playback".to_string());
+            ui.heading(title);
+            ui.separator();
+
+            if ui.button("< Day").clicked()
+                && let Some(prev) = self.playback_date.pred_opt()
+            {
+                self.playback_date = prev;
+                self.enter_playback(cam_id, devices, cameras, ctx, false);
+            }
+            ui.label(self.playback_date.format("%Y-%m-%d").to_string());
+            if ui.button("Day >").clicked()
+                && let Some(next) = self.playback_date.succ_opt()
+            {
+                self.playback_date = next;
+                self.enter_playback(cam_id, devices, cameras, ctx, false);
+            }
+            if ui.button("Today").clicked() {
+                self.playback_date = Local::now().date_naive();
+                self.enter_playback(cam_id, devices, cameras, ctx, false);
+            }
+            if ui.button("Refresh").clicked() {
+                self.enter_playback(cam_id, devices, cameras, ctx, true);
+            }
+            ui.separator();
+            if ui.button("Play/Pause").clicked() {
+                self.playback.toggle_pause();
+            }
+            if ui.button("Stop").clicked() {
+                self.playback.stop();
+            }
+            ui.label(self.playback.state.label());
+        });
+        ui.separator();
+
+        let avail = ui.available_size();
+        let video_h = (avail.y - 72.0).max(180.0);
+        self.playback.tick_and_render(
+            ctx,
+            frame,
+            window.as_ref(),
+            dev,
+            cam,
+            pw.as_ref(),
+            self.controller.settings.rtsp_transport,
+            avail.x as i32,
+            video_h as i32,
+        );
+
+        if let Some(tex_id) = self.playback.texture_id() {
+            ui.image(egui::load::SizedTexture::new(
+                tex_id,
+                egui::vec2(avail.x.max(64.0), video_h),
+            ));
+        } else {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_size(egui::vec2(avail.x.max(64.0), video_h));
+                ui.centered_and_justified(|ui| {
+                    ui.label(self.playback.state.label());
+                });
+            });
+        }
+
+        ui.add_space(6.0);
+        if let Some(win) = window {
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width().max(120.0), 32.0),
+                egui::Sense::click_and_drag(),
+            );
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 4.0, egui::Color32::from_gray(35));
+
+            let spans = win.clip_segments(&self.playback.segments);
+            for span in spans {
+                let x0 = rect.left() + rect.width() * span.start_frac;
+                let x1 = rect.left() + rect.width() * span.end_frac;
+                let seg_rect = egui::Rect::from_min_max(
+                    egui::pos2(x0, rect.top() + 4.0),
+                    egui::pos2(x1.max(x0 + 2.0), rect.bottom() - 4.0),
+                );
+                painter.rect_filled(seg_rect, 2.0, egui::Color32::from_rgb(46, 160, 67));
+            }
+
+            if let Some(cur) = self.playback.current_target_utc {
+                let elapsed = (cur - win.start_utc).num_seconds() as f32;
+                let frac = (elapsed / win.duration_secs as f32).clamp(0.0, 1.0);
+                let x = rect.left() + rect.width() * frac;
+                painter.line_segment(
+                    [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                    egui::Stroke::new(2.0, egui::Color32::YELLOW),
+                );
+            }
+
+            if (response.clicked() || response.dragged())
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let frac = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                let target_utc = win.utc_at_fraction(frac);
+                self.playback.queue_seek(target_utc);
+            }
+        }
     }
 }
