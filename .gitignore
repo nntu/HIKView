@@ -23,3 +23,6 @@ backups/
 Thumbs.db
 .vscode/
 .idea/
+dist/windows-x64/media_poc.exe
+dist/windows-x64/hikview.exe
+dist/windows-x64/media_poc.exe
