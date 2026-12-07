@@ -197,9 +197,11 @@ impl PlaybackManager {
             if let Some(end_ev) = session.core.poll_end_file() {
                 match end_ev {
                     MpvEndFileEvent::Eof => {
+                        tracing::info!(url = %session.redacted_url, "Playback reached EOF");
                         self.state = PlaybackState::Ended;
                     }
                     MpvEndFileEvent::Error(err) => {
+                        tracing::warn!(url = %session.redacted_url, error = %err, "Playback stream error");
                         self.state = PlaybackState::SearchFailed(err);
                     }
                     MpvEndFileEvent::Other(_) => {}
@@ -287,7 +289,9 @@ impl PlaybackManager {
                     return;
                 };
 
+                tracing::info!(url = %redacted_url, %target_utc, "opening Playback stream");
                 if let Err(err) = core.load_file(&raw_url) {
+                    tracing::warn!(url = %redacted_url, error = %err, "Playback loadfile failed");
                     self.state = PlaybackState::SearchFailed(format!("loadfile failed: {err}"));
                     return;
                 }

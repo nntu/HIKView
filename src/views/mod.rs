@@ -249,6 +249,7 @@ impl ViewManager {
         self.db
             .execute(move |conn| repositories::save_view_transactional(conn, &view))
             .await?;
+        tracing::info!(%view_id, "saved custom view");
         let views = self.list_views().await?;
         views
             .into_iter()
@@ -291,10 +292,12 @@ impl ViewManager {
     }
 
     pub async fn delete_view(&self, view_id: Uuid) -> Result<bool, ViewError> {
-        Ok(self
+        let deleted = self
             .db
             .execute(move |conn| repositories::delete_view_transactional(conn, view_id))
-            .await?)
+            .await?;
+        tracing::info!(%view_id, deleted, "deleted custom view");
+        Ok(deleted)
     }
 
     pub async fn get_settings(&self) -> Result<AppSettings, ViewError> {

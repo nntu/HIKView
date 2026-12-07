@@ -174,6 +174,15 @@ impl LiveManager {
 
         let active_keys: HashSet<StreamKey> = self.sessions.keys().cloned().collect();
         let plan = reconcile_desired_streams(&desired_slots, &active_keys, max_active_streams);
+        tracing::info!(
+            view_id = %view.id,
+            view_name = %view.name,
+            stop = plan.to_stop.len(),
+            keep = plan.to_keep.len(),
+            open = plan.to_open.len(),
+            rejected = plan.budget_rejected.len(),
+            "reconciled Live View streams"
+        );
 
         for stop_key in plan.to_stop {
             if let Some(session) = self.sessions.remove(&stop_key) {
@@ -252,7 +261,9 @@ impl LiveManager {
         let mut health = StreamHealthTracker::new();
         let _gen = health.begin_connect();
 
+        tracing::info!(url = %redacted_url, rtsp_tcp, "opening Live stream");
         if let Err(err) = core.load_file(raw_url) {
+            tracing::warn!(url = %redacted_url, error = %err, "Live stream loadfile failed");
             let now_ms = 0;
             health.on_error(health.generation, false, err.to_string(), now_ms, 0.1);
         }
@@ -287,6 +298,7 @@ impl LiveManager {
                     MpvEndFileEvent::Error(e) => format!("mpv error: {e}"),
                     MpvEndFileEvent::Other(code) => format!("stream stopped (code {code})"),
                 };
+                tracing::warn!(url = %session.redacted_url, reason = %reason, "Live stream ended/errored");
                 if let Some(delay) = session.health.on_error(
                     session.health.generation,
                     false,
@@ -333,6 +345,7 @@ impl LiveManager {
                 session.next_retry_at = None;
                 let _ = session.rtsp_transport;
                 let _ = session.health.begin_connect();
+                tracing::info!(url = %session.redacted_url, "reconnecting Live stream");
                 due_reconnect.push(key.clone());
             }
         }

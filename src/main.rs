@@ -5,9 +5,11 @@ use hikview::ui::HikViewApp;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> eframe::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("hikview=info,warn"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    tracing::info!("HikView starting");
 
     if let Err(err) = MpvLibrary::load() {
         tracing::warn!("libmpv not found at startup (video playback unavailable): {err}");

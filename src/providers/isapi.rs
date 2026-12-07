@@ -376,6 +376,14 @@ impl IsapiClient {
         }
 
         let segments = merge_recording_segments(all_segments);
+        tracing::info!(
+            host = %self.endpoint.host,
+            track_id = %req.track_id,
+            pages_fetched,
+            segments = segments.len(),
+            truncated,
+            "ISAPI recording search completed"
+        );
 
         Ok(RecordingSearchResult {
             segments,
@@ -392,6 +400,7 @@ impl IsapiClient {
         body: Option<String>,
     ) -> Result<String, ProviderError> {
         let url = format!("{}{}", self.endpoint.base_url(), path);
+        tracing::debug!(method = %method, host = %self.endpoint.host, path, "ISAPI request");
 
         let mut initial_req = self.http.request(method.clone(), &url);
         if let Some(ref payload) = body {

@@ -60,6 +60,7 @@ pub fn open_and_migrate(path: &Path) -> Result<Connection, StorageError> {
     let mut conn = Connection::open(path)?;
     configure_connection(&conn)?;
     apply_migrations(&mut conn)?;
+    tracing::info!(db = %path.display(), "SQLite database opened and migrated");
     Ok(conn)
 }
 
@@ -85,6 +86,7 @@ pub fn backup_database(src: &Connection, dest_path: &Path) -> Result<(), Storage
     let mut dest = Connection::open(dest_path)?;
     let backup = Backup::new(src, &mut dest)?;
     backup.run_to_completion(100, std::time::Duration::from_millis(10), None)?;
+    tracing::info!(dest = %dest_path.display(), "SQLite backup completed");
     Ok(())
 }
 

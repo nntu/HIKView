@@ -244,8 +244,16 @@ impl DeviceManager {
         let report = client.discover_cameras().await?;
 
         if gen_counter.load(Ordering::SeqCst) != start_gen {
+            tracing::warn!(%device_id, "discarding stale ISAPI discovery response");
             return Err(DeviceError::StaleResponse);
         }
+
+        tracing::info!(
+            %device_id,
+            cameras = report.cameras.len(),
+            complete = report.complete,
+            "ISAPI discovery completed; reconciling camera registry"
+        );
 
         let info_clone = report.device_info.clone();
         let cams_clone = report.cameras.clone();
