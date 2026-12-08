@@ -1072,6 +1072,7 @@ impl HikViewApp {
                 self.controller.settings.rtsp_transport,
                 self.controller.settings.max_active_streams,
             );
+            ctx.request_repaint();
         }
 
         let t = self.t();

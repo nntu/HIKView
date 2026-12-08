@@ -239,10 +239,11 @@ impl AppController {
                 })
                 .collect();
 
-            // Restore startup_view_id ONLY if it exists; never pick randomly if missing.
+            // Restore startup_view_id if valid; otherwise auto-load the first saved view if any.
             self.active_view_id = settings
                 .startup_view_id
-                .filter(|id| views.iter().any(|v| v.id == *id));
+                .filter(|id| views.iter().any(|v| v.id == *id))
+                .or_else(|| views.first().map(|v| v.id));
             self.views = views;
             self.settings = settings;
             if let Some(ini_lang) =
