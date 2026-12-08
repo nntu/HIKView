@@ -1,65 +1,86 @@
 # HikView
 
-Lightweight Multi-NVR Live & Playback Desktop Viewer for Hikvision devices over LAN/VPN, built in Rust with `eframe`/`egui` (`glow`) and `libmpv`.
+> **Ngôn ngữ:** Tiếng Việt | [English](./README.EN.md)
 
-> **Design goal:** 24/7 stability, low CPU/RAM footprint, zero transcoding, and independent encrypted credential storage without mandatory OS Keyring or external servers.
+Ứng dụng desktop nhẹ **Multi-NVR Live & Playback Viewer** dành cho thiết bị Hikvision qua mạng LAN/VPN, được xây dựng bằng Rust với `eframe`/`egui` (`glow`) và `libmpv`.
 
----
-
-## Scope
-
-- **P0 (MVP):**
-  - Multi-NVR CRUD, connection/auth testing, ISAPI camera discovery, cached Camera Registry, manual channel entry, offline-first Device Tree.
-  - Custom Views (`1 / 4 / 9 / 16` grid), cameras from any NVR, drag/drop/swap/resize/duplicate, persistent Views, fullscreen, adaptive `Main/Sub` streams, bounded reconnect.
-  - Single-camera Playback from Saved Views, calendar with recording days, 24h local-day timeline (DST-aware), ISAPI search & seek.
-- **P1 (Post-MVP):** 4-camera synchronized playback, clip export (remux), auto-rotate, kiosk mode, Secure Mode (Master Password with Argon2id).
-- **P2 (Future):** 9/16 playback, PTZ, multi-monitor, Android TV.
-
-**Target desktop platforms:** Windows x64 and macOS (ARM64 / x64).
+> **Mục tiêu thiết kế:** Hoạt động ổn định 24/7, tiêu tốn ít CPU/RAM, không transcoding, giải mã phần cứng qua `libmpv`, và lưu trữ thông tin đăng nhập mã hóa độc lập không phụ thuộc OS keyring hay server ngoài.
 
 ---
 
-## Build Prerequisites
+## Tính năng
 
-> **Note:** Verify exact native library versions and crate bindings during **G0 Technical POC** before locking `Cargo.lock`.
+### Đã triển khai (P0 / G0–G3)
+- **Quản lý nhiều NVR & Khám phá thiết bị (Discovery)**
+  - Thêm, sửa, xóa và kiểm tra kết nối/xác thực tới nhiều đầu ghi Hikvision NVR.
+  - Quét danh sách camera qua ISAPI HTTP Digest (`/ISAPI/ContentMgmt/InputProxy/channels` & `/ISAPI/Streaming/channels`, có cơ chế fallback khi thiếu quyền) hoặc khai báo kênh thủ công.
+  - Đối soát Camera Registry bảo toàn định danh và giao diện Cây thiết bị (Device Tree) + bảng Quản lý thiết bị (Device Management) hoạt động offline-first.
+- **Custom Live View (Lưới `1 / 4 / 9 / 16` ô)**
+  - Phối hợp camera từ nhiều NVR khác nhau vào các View đã lưu; tự động tải View mặc định đã cấu hình (hoặc View đầu tiên) ngay khi khởi động.
+  - Kéo-thả camera từ Device Tree trực tiếp vào ô Live View, kéo-thả để hoán đổi vị trí giữa các ô, lưu hoặc hủy thay đổi bố cục.
+  - Nhấn đúp chuột hoặc bấm **Full** để phóng to toàn màn hình một ô; tự động chuyển luồng `Main`/`Sub`, cơ chế reconnect có giới hạn kèm backoff và thống kê chẩn đoán từng luồng.
+- **Xem lại một camera (Playback)**
+  - Mở Playback trực tiếp từ ô trong Saved View.
+  - Lịch hiển thị các ngày có bản ghi, timeline 24 giờ theo múi giờ địa phương (hỗ trợ DST), tìm kiếm bản ghi ISAPI có phân trang và tua (seek) có debounce.
+  - Chuyển đổi mượt mà giữa Live ↔ Playback và khôi phục nguyên trạng View/vị trí ô trước đó.
+- **Bảo mật, Lưu trữ & Đa ngôn ngữ**
+  - Cơ sở dữ liệu SQLite cục bộ (`rusqlite` bundled, chế độ WAL, migration theo phiên bản) kết hợp mã hóa thông tin đăng nhập bằng **AES-256-GCM** (`master.key`).
+  - Giao diện nền tối (Dark theme) hỗ trợ tiếng Việt (`language/vi.json`) và tiếng Anh (`language/en.json`).
+
+### Lộ trình tiếp theo (P1 / P2)
+- **P1:** Xem lại đồng bộ 4 camera, xuất clip (remux), tự động xoay vòng View (auto-rotate), chế độ Kiosk, Secure Mode (Master Password với Argon2id).
+- **P2:** Xem lại 9/16 camera, điều khiển PTZ, hỗ trợ đa màn hình, Android TV.
+
+**Nền tảng desktop mục tiêu:** Windows x64 và macOS (ARM64 / x64).
+
+---
+
+## Công nghệ sử dụng
+
+| Thành phần | Lựa chọn |
+|---|---|
+| Ngôn ngữ | Rust (edition 2024, toolchain `1.100.1`) |
+| Giao diện (GUI) | `eframe` / `egui` (`0.38.0`, backend OpenGL `glow`) |
+| Video | `libmpv` (FFI động qua `libloading`) |
+| Giao thức | RTSP (mặc định TCP) & ISAPI HTTP Digest |
+| Async / HTTP / XML | `tokio`, `reqwest` (`rustls-tls`), `quick-xml` |
+| Lưu trữ | SQLite (`rusqlite` bundled, WAL, SQL migration theo phiên bản) |
+| Bảo mật | `aes-gcm`, `argon2`, `secrecy`, `zeroize` |
+
+---
+
+## Build & Chạy ứng dụng
 
 ### 1. Rust Toolchain
-- Install Rust via [rustup](https://rustup.rs/).
-- [rust-toolchain.toml](./rust-toolchain.toml) pins Rust `1.99.1` with `rustfmt` and `clippy` (on Windows, use target `x86_64-pc-windows-msvc`).
+- Cài đặt Rust qua [rustup](https://rustup.rs/).
+- [rust-toolchain.toml](./rust-toolchain.toml) cố định phiên bản Rust `1.100.1` kèm `rustfmt` và `clippy` (trên Windows sử dụng target `x86_64-pc-windows-msvc`).
 
-### 2. Native `libmpv`
-- **macOS (Homebrew):**
-  ```sh
-  brew install mpv
-  ```
-  Ensure `libmpv` headers and dynamic library are discoverable by `pkg-config` / linker (e.g., `/opt/homebrew/lib` on Apple Silicon or `/usr/local/lib` on Intel).
-- **Windows (x64):**
-  - `libs/libmpv-2.7z` is included in the repository; [build.ps1](./build.ps1) automatically extracts `libmpv-2.dll` (via `7z` or Windows `tar`) and stages it into `libs/` alongside the built executables and `dist\windows-x64\libs\`.
-  - You can also override the DLL location with `-MpvDir <path>` or `$env:MPV_LIB_DIR`.
-  - Run `.\build.ps1 -Check` to format-check, lint, test, and build, or `.\build.ps1 -Check -Release -Package` to build and package `dist\windows-x64\`.
-  - Run `.\build.ps1 -Run` for the main app or `.\build.ps1 -RunExample media_poc` for the G0 RTSP POC.
+### 2. Thư viện `libmpv` & Lệnh theo nền tảng
 
----
+#### Windows (x64)
+Thư viện `libs/libmpv-2.7z` đã được đóng gói sẵn trong repository. Script [build.ps1](./build.ps1) sẽ tự động giải nén `libmpv-2.dll` (qua `7z` hoặc `tar` có sẵn trên Windows) và đặt cạnh file thực thi cũng như trong thư mục `dist\windows-x64\`.
 
-## Runtime Configuration (`config.ini`)
+```powershell
+# Kiểm tra format, check, clippy (-D warnings), chạy toàn bộ test và build
+.\build.ps1 -Check
 
-Place `config.ini` next to `hikview.exe` (automatically staged by `build.ps1`):
+# Build bản release và đóng gói vào dist\windows-x64\
+.\build.ps1 -Check -Release -Package
 
-```ini
-[logging]
-# Set debug=true to attach/open a Windows console window; debug=false hides the console
-debug=false
-level=hikview=debug,warn
-file=hikview.log
+# Chạy ứng dụng chính
+.\build.ps1 -Run
+
+# Chạy bản POC đa luồng RTSP (G0)
+.\build.ps1 -RunExample media_poc
 ```
 
-`RUST_LOG` environment variable overrides `level` when set.
+Có thể chỉ định đường dẫn `libmpv` khác bằng tham số `-MpvDir <path>` hoặc biến môi trường `$env:MPV_LIB_DIR`.
 
----
-
-## Standard Commands
-
-Once the Cargo project is scaffolded:
+#### macOS (ARM64 / x64)
+```sh
+brew install mpv
+```
+Đảm bảo header và thư viện động `libmpv` có thể được linker tìm thấy (ví dụ `/opt/homebrew/lib` trên Apple Silicon hoặc `/usr/local/lib` trên Intel), sau đó chạy các lệnh Cargo chuẩn:
 
 ```sh
 cargo fmt --all -- --check
@@ -69,30 +90,56 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Run `cargo fmt --all` to format before checking.
+---
+
+## Cấu hình khi chạy
+
+### `config.ini`
+Đặt file `config.ini` cạnh `hikview.exe` (được `build.ps1` tự động copy khi build/package):
+
+```ini
+[logging]
+# Đặt debug=true để mở cửa sổ console Windows; debug=false sẽ ẩn console
+debug=false
+level=hikview=debug,warn
+file=hikview.log
+```
+
+Biến môi trường `RUST_LOG` sẽ ghi đè cấu hình `level` khi được thiết lập.
+
+### `config_poc.ini`
+Dùng cho `examples/media_poc.rs` để cấu hình sẵn các profile test luồng (`[profile.sub_16]`, `[profile.sub_4]`, `[profile.main_4]`, `[profile.main_1]`, v.v.) mà không lưu mật khẩu NVR trong repository.
 
 ---
 
-## Repository Structure
+## Tài liệu tham khảo
 
-See [AGENTS.md](./AGENTS.md) for the full target layout and rules, and:
-- [docs/architecture.md](./docs/architecture.md) — Module boundaries, threading, GL context, and security architecture
-- [docs/decisions.md](./docs/decisions.md) — Architecture Decision Records (ADRs)
-- [docs/progress.md](./docs/progress.md) — Delivery gates (`G0`–`G4`) and status log
-- [docs/benchmark.md](./docs/benchmark.md) — POC targets, measurement protocol, and benchmark logs
-
----
-
-## Security & Licensing Notes
-
-- Credentials are encrypted with **AES-256-GCM** using an application-managed 256-bit DEK (`master.key` with `0600` / user ACL in Automatic Mode; Argon2id-wrapped DEK in P1 Secure Mode).
-- Runtime databases (`hikview.db`), `master.key`, backups, and logs must never be committed to git or included in release archives.
-- Audit LGPL/GPL obligations of distributed `libmpv` / FFmpeg binaries before `G4 Release` (see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)).
+- [AGENTS.md](./AGENTS.md) — Quy tắc kỹ thuật, cấu trúc module và các Delivery Gates
+- [docs/architecture.md](./docs/architecture.md) — Ranh giới module, mô hình luồng (threading), GL context và kiến trúc bảo mật
+- [docs/decisions.md](./docs/decisions.md) — Nhật ký quyết định kiến trúc (ADR)
+- [docs/progress.md](./docs/progress.md) — Tiến độ Delivery Gates (`G0`–`G4`)
+- [docs/benchmark.md](./docs/benchmark.md) — Kịch bản đo hiệu năng POC và kết quả thực tế
 
 ---
 
-## Author
+## Bảo mật & Quyền riêng tư
+
+- Thông tin đăng nhập NVR được mã hóa bằng **AES-256-GCM** với khóa DEK 256-bit do ứng dụng quản lý (`master.key`).
+- Không bao giờ commit cơ sở dữ liệu runtime (`hikview.db`), `master.key`, bản sao lưu hay file log lên git hoặc đưa vào gói phát hành.
+
+---
+
+## Giấy phép (License)
+
+HikView được phát hành theo giấy phép **MIT License**. Xem toàn văn tại [LICENSE](./LICENSE).
+
+### Thông báo bên thứ ba (Third-Party Notices)
+HikView nạp động `libmpv` / FFmpeg tại thời điểm chạy (`libmpv-2.dll` trên Windows, `libmpv.2.dylib` trên macOS). Xem [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) để biết chi tiết về giấy phép và tuân thủ khi phân phối bản nhị phân.
+
+---
+
+## Tác giả
 
 - **Nguyễn Ngọc Tú**
 - Email: <ngoctuct@gmail.com>
-- GitHub: <https://github.com/nntu/>
+- GitHub: <https://github.com/nntu/HIKView>

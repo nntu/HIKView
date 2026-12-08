@@ -6,6 +6,11 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
 jobs:
   package-windows:
     name: Package Windows x64
@@ -16,7 +21,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
           components: rustfmt, clippy
 
@@ -24,47 +29,55 @@ jobs:
         shell: pwsh
         run: ./build.ps1 -Check -Release -Package
 
-      - name: Copy license notices and generate SHA256SUMS
+      - name: Stage license, docs, and create release archive
         shell: pwsh
         run: |
+          Copy-Item LICENSE dist/windows-x64/LICENSE -Force
+          Copy-Item README.EN.md dist/windows-x64/README.EN.md -Force
           Copy-Item THIRD_PARTY_NOTICES.md dist/windows-x64/THIRD_PARTY_NOTICES.md -Force
-          Get-ChildItem dist/windows-x64 -File | ForEach-Object {
-            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$h  $($_.Name)"
-          } | Set-Content -Encoding utf8 dist/windows-x64/SHA256SUMS.txt
 
-      - name: Upload Windows artifact
+          New-Item -ItemType Directory -Path dist/release -Force | Out-Null
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
+          $zipName = "hikview-$tag-windows-x64.zip"
+          $zipPath = "dist/release/$zipName"
+
+          Compress-Archive -Path dist/windows-x64/* -DestinationPath $zipPath -Force
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash  $zipName" | Set-Content -Encoding utf8 dist/release/SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/release/*.zip'
+
+      - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hikview-windows-x64
-          path: dist/windows-x64/
+          name: hikview-windows-x64-release
+          path: dist/release/
 
-  package-macos:
-    name: Package macOS ARM64
-    runs-on: macos-latest
+  # macOS release temporarily paused until verified on real macOS hardware.
+  # package-macos:
+  #   name: Package macOS ARM64
+  #   runs-on: macos-latest
+  #   ...
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: package-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
         with:
-          toolchain: 1.99.1
-          targets: aarch64-apple-darwin
-          components: rustfmt, clippy
+          name: hikview-windows-x64-release
+          path: release-assets
 
-      - name: Build release
-        run: cargo build --release --locked --target aarch64-apple-darwin
-
-      - name: Stage macOS artifact
-        run: |
-          mkdir -p dist/macos-arm64/config
-          cp target/aarch64-apple-darwin/release/hikview dist/macos-arm64/
-          cp README.md THIRD_PARTY_NOTICES.md dist/macos-arm64/
-          cp config/example.json dist/macos-arm64/config/
-          (cd dist/macos-arm64 && shasum -a 256 hikview README.md THIRD_PARTY_NOTICES.md > SHA256SUMS.txt)
-
-      - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: hikview-macos-arm64
-          path: dist/macos-arm64/
+          generate_release_notes: true
+          files: |
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt

@@ -1,6 +1,6 @@
 # Third-Party Notices & License Compliance
 
-HikView itself is dual-licensed under `MIT OR Apache-2.0`.
+HikView itself is licensed under the `MIT` License (see [LICENSE](./LICENSE)).
 
 ## Native Runtime Dependency: `libmpv` / FFmpeg
 
