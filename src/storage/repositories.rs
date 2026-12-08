@@ -1330,6 +1330,11 @@ pub fn query_telemetry_evaluation(
     Ok((sys_summary, out))
 }
 
+pub const TELEMETRY_UNSTABLE_UPTIME_PCT: f64 = 95.0;
+pub const TELEMETRY_HIGH_SUB_BITRATE_KBPS: f64 = 1000.0;
+pub const TELEMETRY_HIGH_NVR_MBPS: f64 = 20.0;
+pub const TELEMETRY_LOW_FPS: f64 = 10.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NvrEvaluationSummary {
     pub device_id: Uuid,

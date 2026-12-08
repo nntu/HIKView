@@ -18,6 +18,7 @@ use crate::security::key_manager::KeyManagerError;
 pub const MIGRATION_0001: &str = include_str!("../../migrations/0001_initial.sql");
 pub const MIGRATION_0002: &str = include_str!("../../migrations/0002_ui_language.sql");
 pub const MIGRATION_0003: &str = include_str!("../../migrations/0003_telemetry_metrics.sql");
+pub const MIGRATION_0004: &str = include_str!("../../migrations/0004_performance_indexes.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -49,7 +50,7 @@ pub enum StorageError {
     WorkerClosed,
 }
 
-const LATEST_SCHEMA_VERSION: i64 = 3;
+const LATEST_SCHEMA_VERSION: i64 = 4;
 
 /// Opens a local SQLite database, enforces required PRAGMAs, and applies pending migrations.
 pub fn open_and_migrate(path: &Path) -> Result<Connection, StorageError> {
@@ -97,7 +98,10 @@ fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
         "PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;
          PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = FULL;",
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16384;
+         PRAGMA mmap_size = 67108864;",
     )?;
     Ok(())
 }
@@ -152,6 +156,16 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
             [3_i64],
+        )?;
+        tx.commit()?;
+    }
+
+    if current_version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_0004)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
+            [4_i64],
         )?;
         tx.commit()?;
     }
@@ -587,5 +601,80 @@ mod tests {
         assert_eq!(nvr_evals[0].total_samples, 3);
         assert_eq!(nvr_evals[0].peak_sum_bitrate_kbps, 800);
         assert!((nvr_evals[0].uptime_pct - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn query_plans_use_covering_indexes_for_telemetry() {
+        let mut conn = open_in_memory_and_migrate().expect("init in-memory db");
+        let dek = DataEncryptionKey::generate();
+        let dev_id = Uuid::new_v4();
+        upsert_device(
+            &mut conn,
+            &DeviceUpsert {
+                id: dev_id,
+                name: "NVR-Plan".to_string(),
+                host: "10.0.0.1".to_string(),
+                http_scheme: HttpScheme::Http,
+                http_port: 80,
+                rtsp_port: 554,
+                username: "admin".to_string(),
+                password: Some(SecretString::from("pass".to_string())),
+                enabled: true,
+            },
+            &dek,
+        )
+        .expect("insert dev");
+        let cam = vec![repositories::CameraTelemetrySampleInput {
+            device_id: dev_id,
+            camera_id: None,
+            channel_id: "1".to_string(),
+            quality: "sub".to_string(),
+            codec: "H.264".to_string(),
+            resolution: "640x480".to_string(),
+            hwdec: "d3d11va-copy".to_string(),
+            bitrate_kbps: 400,
+            fps: 20.0,
+            state: "Playing".to_string(),
+        }];
+        for i in 0..40 {
+            let day = if i < 35 { "2026-12-01" } else { "2026-12-08" };
+            let ts = format!("{day}T00:{:02}:00Z", i % 60);
+            repositories::insert_telemetry_batch(&mut conn, &ts, 30, 1, 400, 0.4, 0.05, &cam)
+                .expect("insert sample");
+        }
+        conn.execute_batch("ANALYZE;").expect("analyze");
+
+        let sys_plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT COUNT(*), COALESCE(SUM(total_bitrate_kbps), 0), COALESCE(SUM(est_mb_per_s * CAST(interval_secs AS REAL)), 0.0)
+                 FROM system_traffic_samples
+                 WHERE sampled_at >= '2026-12-08T00:00:00Z'",
+                [],
+                |r| r.get(3),
+            )
+            .expect("explain sys query");
+        assert!(
+            sys_plan.contains("COVERING INDEX")
+                && sys_plan.contains("idx_sys_traffic_sampled_covering"),
+            "expected covering index on system_traffic_samples, got: {sys_plan}"
+        );
+
+        let cam_plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT device_id, channel_id, quality, MAX(camera_id), MAX(codec), MAX(resolution), COUNT(*)
+                 FROM camera_telemetry_samples
+                 WHERE sampled_at >= '2026-12-08T00:00:00Z'
+                 GROUP BY device_id, channel_id, quality",
+                [],
+                |r| r.get(3),
+            )
+            .expect("explain cam query");
+        assert!(
+            cam_plan.contains("COVERING INDEX")
+                && cam_plan.contains("idx_cam_telemetry_eval_covering"),
+            "expected covering index on camera_telemetry_samples, got: {cam_plan}"
+        );
     }
 }

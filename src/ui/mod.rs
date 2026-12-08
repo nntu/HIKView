@@ -28,7 +28,10 @@ use crate::playback::manager::{PlaybackManager, PlaybackState};
 use crate::playback::search::{CalendarCache, CalendarCacheKey};
 use crate::playback::timeline::LocalDayWindow;
 use crate::providers::manual::ManualChannelSpec;
-use crate::storage::repositories::{CryptoMode, TelemetryEvaluationReport};
+use crate::storage::repositories::{
+    CryptoMode, TELEMETRY_HIGH_NVR_MBPS, TELEMETRY_HIGH_SUB_BITRATE_KBPS, TELEMETRY_LOW_FPS,
+    TELEMETRY_UNSTABLE_UPTIME_PCT, TelemetryEvaluationReport,
+};
 use crate::ui::theme::{
     ACCENT_BLUE, BG_CANVAS, BG_SURFACE, BORDER_SUBTLE, STATUS_ERR, STATUS_MUTED, STATUS_OK,
     STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, colored_button, colored_small_button, primary_button,
@@ -2932,15 +2935,16 @@ impl HikViewApp {
                                     ));
                                     ui.label(format!("{:.1} fps · {:.1}%", n.avg_fps, n.uptime_pct));
 
-                                    let (eval_lbl, eval_col) = if n.uptime_pct < 95.0 {
-                                        ("Unstable (<95%)", STATUS_ERR)
-                                    } else if n.sum_avg_mbps > 20.0 {
-                                        ("High Bandwidth", STATUS_WARN)
-                                    } else if n.avg_fps > 0.0 && n.avg_fps < 10.0 {
-                                        ("Low FPS", STATUS_WARN)
-                                    } else {
-                                        ("Healthy", STATUS_OK)
-                                    };
+                                    let (eval_lbl, eval_col) =
+                                        if n.uptime_pct < TELEMETRY_UNSTABLE_UPTIME_PCT {
+                                            ("Unstable (<95%)", STATUS_ERR)
+                                        } else if n.sum_avg_mbps > TELEMETRY_HIGH_NVR_MBPS {
+                                            ("High Bandwidth", STATUS_WARN)
+                                        } else if n.avg_fps > 0.0 && n.avg_fps < TELEMETRY_LOW_FPS {
+                                            ("Low FPS", STATUS_WARN)
+                                        } else {
+                                            ("Healthy", STATUS_OK)
+                                        };
                                     status_pill(ui, eval_lbl, eval_col);
                                     ui.end_row();
                                 }
@@ -2960,9 +2964,10 @@ impl HikViewApp {
                     ui.add_space(6.0);
                     if rows.is_empty() {
                         ui.label(
-                            egui::RichText::new(
-                                "No per-camera telemetry samples in this window yet. Keep Live View open for 30s.",
-                            )
+                            egui::RichText::new(format!(
+                                "No per-camera telemetry samples in this window yet. Keep Live View open for {}s.",
+                                self.controller.telemetry_cfg.interval_secs
+                            ))
                             .color(TEXT_MUTED),
                         );
                         return;
@@ -3008,15 +3013,18 @@ impl HikViewApp {
                                 ui.label(format!("{:.1}", r.total_est_mb));
                                 ui.label(format!("{:.1} fps · {:.1}%", r.avg_fps, r.uptime_pct));
 
-                                let (eval_lbl, eval_col) = if r.uptime_pct < 95.0 {
-                                    ("Unstable (<95%)", STATUS_ERR)
-                                } else if r.quality == "sub" && r.avg_bitrate_kbps > 1000.0 {
-                                    ("High Sub Bitrate", STATUS_WARN)
-                                } else if r.avg_fps > 0.0 && r.avg_fps < 10.0 {
-                                    ("Low FPS", STATUS_WARN)
-                                } else {
-                                    ("Healthy", STATUS_OK)
-                                };
+                                let (eval_lbl, eval_col) =
+                                    if r.uptime_pct < TELEMETRY_UNSTABLE_UPTIME_PCT {
+                                        ("Unstable (<95%)", STATUS_ERR)
+                                    } else if r.quality == "sub"
+                                        && r.avg_bitrate_kbps > TELEMETRY_HIGH_SUB_BITRATE_KBPS
+                                    {
+                                        ("High Sub Bitrate", STATUS_WARN)
+                                    } else if r.avg_fps > 0.0 && r.avg_fps < TELEMETRY_LOW_FPS {
+                                        ("Low FPS", STATUS_WARN)
+                                    } else {
+                                        ("Healthy", STATUS_OK)
+                                    };
                                 status_pill(ui, eval_lbl, eval_col);
                                 ui.end_row();
                             }
