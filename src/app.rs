@@ -754,6 +754,65 @@ impl AppController {
         });
     }
 
+    pub fn assign_live_slot_camera(&mut self, view_id: Uuid, pos: u8, camera_id: Uuid) -> bool {
+        let Some(view) = self.views.iter_mut().find(|v| v.id == view_id) else {
+            return false;
+        };
+        if pos >= view.layout.count() {
+            return false;
+        }
+        if let Some(slot) = view.slots.iter_mut().find(|s| s.position == pos) {
+            slot.camera_id = Some(camera_id);
+        } else {
+            view.slots.push(crate::core::ViewSlot {
+                position: pos,
+                camera_id: Some(camera_id),
+                quality: crate::core::StreamQuality::Auto,
+            });
+            view.slots.sort_by_key(|s| s.position);
+        }
+        self.live_dirty = true;
+        true
+    }
+
+    pub fn swap_live_slots(&mut self, view_id: Uuid, a: u8, b: u8) -> bool {
+        if a == b {
+            return false;
+        }
+        let Some(view) = self.views.iter_mut().find(|v| v.id == view_id) else {
+            return false;
+        };
+        if a >= view.layout.count() || b >= view.layout.count() {
+            return false;
+        }
+        let mut draft = ViewDraft::from_saved(view);
+        if draft.swap_slots(a, b).is_err() {
+            return false;
+        }
+        view.slots = draft.slots.into_values().collect();
+        self.live_dirty = true;
+        true
+    }
+
+    pub fn save_view_draft_blocking(&mut self, draft: &ViewDraft) -> Result<(), String> {
+        let saved = self
+            .runtime
+            .block_on(self.view_manager.save_draft(draft))
+            .map_err(|e| e.to_string())?;
+        if let Ok(views) = self.runtime.block_on(self.view_manager.list_views()) {
+            self.views = views;
+        }
+        self.status_line = format!("Saved View '{}'", saved.name);
+        Ok(())
+    }
+
+    pub fn reload_views_blocking(&mut self) {
+        if let Ok(views) = self.runtime.block_on(self.view_manager.list_views()) {
+            self.views = views;
+        }
+        self.live_dirty = true;
+    }
+
     pub fn save_view_draft(&self, draft: ViewDraft, ctx: &egui::Context) {
         let vm = self.view_manager.clone();
         let tx = self.event_tx.clone();

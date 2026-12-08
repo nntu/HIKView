@@ -116,6 +116,9 @@ pub struct HikViewApp {
     selected_slot: Option<u8>,
     fullscreen_slot: Option<u8>,
     pending_unsaved_switch: Option<Uuid>,
+    live_view_dirty: Option<Uuid>,
+    pending_close_confirm: bool,
+    allow_close: bool,
     pending_shrink_confirm: Option<(GridLayout, usize)>,
     pending_delete_view: Option<(Uuid, String)>,
     show_about: bool,
@@ -162,6 +165,9 @@ impl HikViewApp {
             selected_slot: None,
             fullscreen_slot: None,
             pending_unsaved_switch: None,
+            live_view_dirty: None,
+            pending_close_confirm: false,
+            allow_close: false,
             pending_shrink_confirm: None,
             pending_delete_view: None,
             show_about: false,
@@ -201,13 +207,14 @@ impl HikViewApp {
     }
 
     fn switch_to_view(&mut self, view_id: Uuid) {
-        if let Some(draft) = &self.view_draft
-            && draft.dirty
+        if (self.view_draft.as_ref().is_some_and(|d| d.dirty))
+            || self.live_view_dirty.is_some_and(|id| id != view_id)
         {
             self.pending_unsaved_switch = Some(view_id);
             return;
         }
         self.view_draft = None;
+        self.live_view_dirty = None;
         self.fullscreen_slot = None;
         self.playback_camera_id = None;
         self.playback.stop();
@@ -1184,11 +1191,13 @@ impl HikViewApp {
         let startup_view_id = self.controller.settings.startup_view_id;
         let is_default_view = startup_view_id == Some(view.id);
 
+        let is_live_dirty = self.live_view_dirty == Some(view.id);
         ui.horizontal(|ui| {
-            let selected_label = if is_default_view {
-                format!("★ {}", view.name)
-            } else {
-                view.name.clone()
+            let selected_label = match (is_default_view, is_live_dirty) {
+                (true, true) => format!("★ {} *", view.name),
+                (true, false) => format!("★ {}", view.name),
+                (false, true) => format!("{} *", view.name),
+                (false, false) => view.name.clone(),
             };
             let mut next_view_id: Option<Uuid> = None;
             egui::ComboBox::from_id_salt("live_view_selector")
@@ -1217,6 +1226,20 @@ impl HikViewApp {
                 &format!("{} {}", view.layout.count(), t.grid_suffix),
                 ACCENT_BLUE,
             );
+            if is_live_dirty {
+                if colored_small_button(ui, &t.btn_save_view, STATUS_OK).clicked() {
+                    let draft = ViewDraft::from_saved(&view);
+                    if let Err(err) = self.controller.save_view_draft_blocking(&draft) {
+                        self.controller.last_error = Some(err);
+                    } else {
+                        self.live_view_dirty = None;
+                    }
+                }
+                if ui.small_button(&t.btn_discard_and_switch).clicked() {
+                    self.live_view_dirty = None;
+                    self.controller.reload_views_blocking();
+                }
+            }
             if colored_small_button(
                 ui,
                 if is_default_view {
@@ -1289,92 +1312,109 @@ impl HikViewApp {
             Stroke::new(1.0, BORDER_SUBTLE)
         };
 
-        let tile_resp = egui::Frame::NONE
+        let tile_frame = egui::Frame::NONE
             .fill(BG_CANVAS)
             .stroke(tile_stroke)
             .corner_radius(CornerRadius::same(2))
-            .inner_margin(Margin::same(1))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.set_min_size(egui::vec2(w, h));
-                    ui.set_max_size(egui::vec2(w, h));
+            .inner_margin(Margin::same(1));
 
-                    let body_size = egui::vec2(w.max(64.0), h.max(48.0));
-                    let (tile_rect, _) = ui.allocate_exact_size(body_size, egui::Sense::hover());
-                    let is_hovered = ui
-                        .ctx()
-                        .pointer_hover_pos()
-                        .is_some_and(|p| tile_rect.contains(p));
+        let (tile_resp, dropped_payload) = ui.dnd_drop_zone::<DragPayload, _>(tile_frame, |ui| {
+            ui.vertical(|ui| {
+                ui.set_min_size(egui::vec2(w, h));
+                ui.set_max_size(egui::vec2(w, h));
 
-                    if let SlotStatus::Active(ref key) = status
-                        && let Some(tex_id) = self.live.session_texture_id(key)
-                    {
-                        let img_resp = ui.put(
-                            tile_rect,
-                            egui::Image::new(egui::load::SizedTexture::new(tex_id, body_size))
-                                .sense(egui::Sense::click()),
-                        );
-                        if img_resp.clicked() {
-                            self.selected_live_slot = Some(pos);
-                        }
-                        if img_resp.double_clicked() {
-                            if is_fullscreen {
-                                self.fullscreen_slot = None;
-                            } else {
-                                self.fullscreen_slot = Some(pos);
-                            }
-                            self.controller.live_dirty = true;
-                        }
-                    } else {
-                        if matches!(
-                            status,
-                            SlotStatus::CameraUnavailable(_) | SlotStatus::MediaLibraryMissing(_)
-                        ) {
-                            ui.painter().rect_filled(
-                                tile_rect,
-                                0.0,
-                                egui::Color32::from_rgb(34, 16, 20),
-                            );
-                        }
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(tile_rect), |ui| {
-                            ui.centered_and_justified(|ui| {
-                                let (msg, msg_color) = match status {
-                                    SlotStatus::Empty => {
-                                        (format!("{cam_title}\n{}", t.slot_empty_body), TEXT_MUTED)
-                                    }
-                                    SlotStatus::CameraUnavailable(ref r) => (
-                                        format!("✕ {cam_title}\n[OFFLINE] {r}"),
-                                        egui::Color32::from_rgb(240, 115, 115),
-                                    ),
-                                    SlotStatus::BudgetExceeded => (
-                                        format!("{cam_title}\n{}", t.slot_budget_body),
-                                        STATUS_WARN,
-                                    ),
-                                    SlotStatus::MediaLibraryMissing(ref e) => {
-                                        (format!("⚠ {cam_title}\n{e}"), STATUS_ERR)
-                                    }
-                                    SlotStatus::Active(_) => {
-                                        (format!("{cam_title}\n{}", t.slot_connecting), TEXT_MUTED)
-                                    }
-                                };
-                                ui.label(egui::RichText::new(msg).size(12.0).color(msg_color));
-                            });
-                        });
+                let body_size = egui::vec2(w.max(64.0), h.max(48.0));
+                let (tile_rect, _) = ui.allocate_exact_size(body_size, egui::Sense::hover());
+                let is_hovered = ui
+                    .ctx()
+                    .pointer_hover_pos()
+                    .is_some_and(|p| tile_rect.contains(p));
+
+                if let SlotStatus::Active(ref key) = status
+                    && let Some(tex_id) = self.live.session_texture_id(key)
+                {
+                    let img_resp = ui.put(
+                        tile_rect,
+                        egui::Image::new(egui::load::SizedTexture::new(tex_id, body_size))
+                            .sense(egui::Sense::click()),
+                    );
+                    if img_resp.clicked() {
+                        self.selected_live_slot = Some(pos);
                     }
-
-                    // Show top info overlay & bottom control bar ONLY when mouse hovers this tile
-                    if is_hovered {
-                        let overlay_bg = egui::Color32::from_rgba_unmultiplied(10, 14, 20, 200);
-                        let top_h = 22.0_f32.min(h * 0.3);
-                        let top_rect = egui::Rect::from_min_size(
-                            tile_rect.min,
-                            egui::vec2(tile_rect.width(), top_h),
+                    if img_resp.double_clicked() {
+                        if is_fullscreen {
+                            self.fullscreen_slot = None;
+                        } else {
+                            self.fullscreen_slot = Some(pos);
+                        }
+                        self.controller.live_dirty = true;
+                    }
+                } else {
+                    if matches!(
+                        status,
+                        SlotStatus::CameraUnavailable(_) | SlotStatus::MediaLibraryMissing(_)
+                    ) {
+                        ui.painter().rect_filled(
+                            tile_rect,
+                            0.0,
+                            egui::Color32::from_rgb(34, 16, 20),
                         );
-                        ui.painter().rect_filled(top_rect, 0.0, overlay_bg);
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(top_rect), |ui| {
-                            ui.set_clip_rect(top_rect);
-                            ui.horizontal_centered(|ui| {
-                                ui.add_space(4.0);
+                    }
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(tile_rect), |ui| {
+                        ui.centered_and_justified(|ui| {
+                            let (msg, msg_color) = match status {
+                                SlotStatus::Empty => {
+                                    (format!("{cam_title}\n{}", t.slot_empty_body), TEXT_MUTED)
+                                }
+                                SlotStatus::CameraUnavailable(ref r) => (
+                                    format!("✕ {cam_title}\n[OFFLINE] {r}"),
+                                    egui::Color32::from_rgb(240, 115, 115),
+                                ),
+                                SlotStatus::BudgetExceeded => {
+                                    (format!("{cam_title}\n{}", t.slot_budget_body), STATUS_WARN)
+                                }
+                                SlotStatus::MediaLibraryMissing(ref e) => {
+                                    (format!("⚠ {cam_title}\n{e}"), STATUS_ERR)
+                                }
+                                SlotStatus::Active(_) => {
+                                    (format!("{cam_title}\n{}", t.slot_connecting), TEXT_MUTED)
+                                }
+                            };
+                            ui.label(egui::RichText::new(msg).size(12.0).color(msg_color));
+                        });
+                    });
+                }
+
+                // Show top info overlay & bottom control bar ONLY when mouse hovers this tile
+                if is_hovered {
+                    let overlay_bg = egui::Color32::from_rgba_unmultiplied(10, 14, 20, 200);
+                    let top_h = 22.0_f32.min(h * 0.3);
+                    let top_rect = egui::Rect::from_min_size(
+                        tile_rect.min,
+                        egui::vec2(tile_rect.width(), top_h),
+                    );
+                    ui.painter().rect_filled(top_rect, 0.0, overlay_bg);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(top_rect), |ui| {
+                        ui.set_clip_rect(top_rect);
+                        ui.horizontal_centered(|ui| {
+                            ui.add_space(4.0);
+                            if camera_id.is_some() {
+                                ui.dnd_drag_source(
+                                    ui.make_persistent_id(("live_slot_drag", pos)),
+                                    DragPayload::Slot(pos),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&cam_title)
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            } else {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&cam_title)
@@ -1384,136 +1424,150 @@ impl HikViewApp {
                                     )
                                     .truncate(),
                                 );
-                                if let SlotStatus::Active(ref key) = status
-                                    && let Some((res, fps, kbps, _hw)) =
-                                        self.live.session_overlay_info(key)
-                                {
-                                    let q_lbl = match key.quality {
-                                        crate::core::ResolvedQuality::Main => "Main",
-                                        crate::core::ResolvedQuality::Sub => "Sub",
-                                    };
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{q_lbl} ({kbps}kbps, {res}, {fps:.0}fps)"
-                                                ))
-                                                .size(10.5)
-                                                .color(TEXT_MUTED),
-                                            );
-                                        },
-                                    );
-                                }
-                            });
-                        });
-
-                        let bot_h = 24.0_f32.min(h * 0.35);
-                        let bot_rect = egui::Rect::from_min_size(
-                            egui::pos2(tile_rect.left(), tile_rect.bottom() - bot_h),
-                            egui::vec2(tile_rect.width(), bot_h),
-                        );
-                        ui.painter().rect_filled(bot_rect, 0.0, overlay_bg);
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(bot_rect), |ui| {
-                            ui.set_clip_rect(bot_rect);
-                            ui.horizontal_centered(|ui| {
-                                ui.add_space(4.0);
-                                match &status {
-                                    SlotStatus::Active(key) => {
-                                        if let Some(state) = self.live.session_state(key) {
-                                            let q_tag = match key.quality {
-                                                crate::core::ResolvedQuality::Main => "MAIN",
-                                                crate::core::ResolvedQuality::Sub => "SUB",
-                                            };
-                                            let (badge, color, tip) = match state {
-                                                StreamLifecycleState::Playing { hwdec, .. } => (
-                                                    format!("LIVE · {q_tag}"),
-                                                    STATUS_OK,
-                                                    format!("LIVE · {q_tag} · {hwdec}"),
-                                                ),
-                                                StreamLifecycleState::Stale { last_frame_ms } => (
-                                                    format!("STALE @{last_frame_ms}ms"),
-                                                    STATUS_WARN,
-                                                    format!("STALE @{last_frame_ms}ms"),
-                                                ),
-                                                StreamLifecycleState::AuthError(_) => (
-                                                    t.slot_auth_err.to_string(),
-                                                    STATUS_ERR,
-                                                    t.slot_auth_err.to_string(),
-                                                ),
-                                                StreamLifecycleState::Reconnecting {
-                                                    attempt,
-                                                    ..
-                                                } => (
-                                                    format!("RETRY #{attempt}"),
-                                                    STATUS_WARN,
-                                                    format!("RETRY #{attempt}"),
-                                                ),
-                                                other => (
-                                                    other.label().to_string(),
-                                                    ACCENT_BLUE,
-                                                    other.label().to_string(),
-                                                ),
-                                            };
-                                            ui.scope(|ui| {
-                                                status_pill(ui, &badge, color);
-                                            })
-                                            .response
-                                            .on_hover_text(tip);
-                                        }
-                                    }
-                                    SlotStatus::Empty => {
-                                        status_pill(ui, &t.slot_empty_badge, STATUS_MUTED);
-                                    }
-                                    SlotStatus::CameraUnavailable(_) => {
-                                        status_pill(ui, &t.slot_unavailable, STATUS_WARN);
-                                    }
-                                    SlotStatus::BudgetExceeded => {
-                                        status_pill(ui, &t.slot_budget_cap, STATUS_ERR);
-                                    }
-                                    SlotStatus::MediaLibraryMissing(_) => {
-                                        status_pill(ui, &t.slot_no_libmpv, STATUS_ERR);
-                                    }
-                                }
-
+                            }
+                            if let SlotStatus::Active(ref key) = status
+                                && let Some((res, fps, kbps, _hw)) =
+                                    self.live.session_overlay_info(key)
+                            {
+                                let q_lbl = match key.quality {
+                                    crate::core::ResolvedQuality::Main => "Main",
+                                    crate::core::ResolvedQuality::Sub => "Sub",
+                                };
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.add_space(4.0);
-                                        let compact = w < 260.0;
-                                        if matches!(status, SlotStatus::Active(_)) {
-                                            let full_lbl =
-                                                if compact { "⛶" } else { t.btn_full.as_str() };
-                                            if !is_fullscreen
-                                                && colored_small_button(ui, full_lbl, ACCENT_BLUE)
-                                                    .on_hover_text(&t.btn_full)
-                                                    .clicked()
-                                            {
-                                                self.fullscreen_slot = Some(pos);
-                                                self.controller.live_dirty = true;
-                                            }
-                                            let play_lbl =
-                                                if compact { "▶" } else { t.btn_play.as_str() };
-                                            if let Some(cid) = camera_id
-                                                && colored_small_button(ui, play_lbl, STATUS_OK)
-                                                    .on_hover_text(&t.btn_play)
-                                                    .clicked()
-                                            {
-                                                self.enter_playback(
-                                                    cid, devices, cameras, ctx, false,
-                                                );
-                                            }
-                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{q_lbl} ({kbps}kbps, {res}, {fps:.0}fps)"
+                                            ))
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                        );
                                     },
                                 );
-                            });
+                            }
                         });
-                    }
-                });
+                    });
+
+                    let bot_h = 24.0_f32.min(h * 0.35);
+                    let bot_rect = egui::Rect::from_min_size(
+                        egui::pos2(tile_rect.left(), tile_rect.bottom() - bot_h),
+                        egui::vec2(tile_rect.width(), bot_h),
+                    );
+                    ui.painter().rect_filled(bot_rect, 0.0, overlay_bg);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(bot_rect), |ui| {
+                        ui.set_clip_rect(bot_rect);
+                        ui.horizontal_centered(|ui| {
+                            ui.add_space(4.0);
+                            match &status {
+                                SlotStatus::Active(key) => {
+                                    if let Some(state) = self.live.session_state(key) {
+                                        let q_tag = match key.quality {
+                                            crate::core::ResolvedQuality::Main => "MAIN",
+                                            crate::core::ResolvedQuality::Sub => "SUB",
+                                        };
+                                        let (badge, color, tip) = match state {
+                                            StreamLifecycleState::Playing { hwdec, .. } => (
+                                                format!("LIVE · {q_tag}"),
+                                                STATUS_OK,
+                                                format!("LIVE · {q_tag} · {hwdec}"),
+                                            ),
+                                            StreamLifecycleState::Stale { last_frame_ms } => (
+                                                format!("STALE @{last_frame_ms}ms"),
+                                                STATUS_WARN,
+                                                format!("STALE @{last_frame_ms}ms"),
+                                            ),
+                                            StreamLifecycleState::AuthError(_) => (
+                                                t.slot_auth_err.to_string(),
+                                                STATUS_ERR,
+                                                t.slot_auth_err.to_string(),
+                                            ),
+                                            StreamLifecycleState::Reconnecting {
+                                                attempt, ..
+                                            } => (
+                                                format!("RETRY #{attempt}"),
+                                                STATUS_WARN,
+                                                format!("RETRY #{attempt}"),
+                                            ),
+                                            other => (
+                                                other.label().to_string(),
+                                                ACCENT_BLUE,
+                                                other.label().to_string(),
+                                            ),
+                                        };
+                                        ui.scope(|ui| {
+                                            status_pill(ui, &badge, color);
+                                        })
+                                        .response
+                                        .on_hover_text(tip);
+                                    }
+                                }
+                                SlotStatus::Empty => {
+                                    status_pill(ui, &t.slot_empty_badge, STATUS_MUTED);
+                                }
+                                SlotStatus::CameraUnavailable(_) => {
+                                    status_pill(ui, &t.slot_unavailable, STATUS_WARN);
+                                }
+                                SlotStatus::BudgetExceeded => {
+                                    status_pill(ui, &t.slot_budget_cap, STATUS_ERR);
+                                }
+                                SlotStatus::MediaLibraryMissing(_) => {
+                                    status_pill(ui, &t.slot_no_libmpv, STATUS_ERR);
+                                }
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(4.0);
+                                    let compact = w < 260.0;
+                                    if matches!(status, SlotStatus::Active(_)) {
+                                        let full_lbl =
+                                            if compact { "⛶" } else { t.btn_full.as_str() };
+                                        if !is_fullscreen
+                                            && colored_small_button(ui, full_lbl, ACCENT_BLUE)
+                                                .on_hover_text(&t.btn_full)
+                                                .clicked()
+                                        {
+                                            self.fullscreen_slot = Some(pos);
+                                            self.controller.live_dirty = true;
+                                        }
+                                        let play_lbl =
+                                            if compact { "▶" } else { t.btn_play.as_str() };
+                                        if let Some(cid) = camera_id
+                                            && colored_small_button(ui, play_lbl, STATUS_OK)
+                                                .on_hover_text(&t.btn_play)
+                                                .clicked()
+                                        {
+                                            self.enter_playback(cid, devices, cameras, ctx, false);
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
             });
+        });
         if tile_resp.response.clicked() {
             self.selected_live_slot = Some(pos);
+        }
+        if let Some(payload) = dropped_payload
+            && let Some(active_id) = self.controller.active_view_id
+        {
+            let changed = match *payload {
+                DragPayload::Camera(cam_id) => self
+                    .controller
+                    .assign_live_slot_camera(active_id, pos, cam_id),
+                DragPayload::Slot(src_pos) => {
+                    self.controller.swap_live_slots(active_id, src_pos, pos)
+                }
+            };
+            if changed {
+                self.live_view_dirty = Some(active_id);
+                self.selected_live_slot = Some(pos);
+            }
         }
     }
 
@@ -1560,6 +1614,17 @@ impl HikViewApp {
                         if primary_button(ui, &t.btn_save_and_switch).clicked() {
                             if let Some(draft) = self.view_draft.take() {
                                 self.controller.save_view_draft(draft, ctx);
+                            } else if let Some(dirty_id) = self.live_view_dirty.take()
+                                && let Some(v) = self
+                                    .controller
+                                    .views
+                                    .iter()
+                                    .find(|v| v.id == dirty_id)
+                                    .cloned()
+                            {
+                                let _ = self
+                                    .controller
+                                    .save_view_draft_blocking(&ViewDraft::from_saved(&v));
                             }
                             self.controller.active_view_id = Some(target_view_id);
                             self.controller.live_dirty = true;
@@ -1567,12 +1632,57 @@ impl HikViewApp {
                         }
                         if ui.button(&t.btn_discard_and_switch).clicked() {
                             self.view_draft = None;
+                            if self.live_view_dirty.take().is_some() {
+                                self.controller.reload_views_blocking();
+                            }
                             self.controller.active_view_id = Some(target_view_id);
                             self.controller.live_dirty = true;
                             self.pending_unsaved_switch = None;
                         }
                         if ui.button(&t.btn_cancel).clicked() {
                             self.pending_unsaved_switch = None;
+                        }
+                    });
+                });
+        }
+
+        if self.pending_close_confirm {
+            egui::Window::new(&t.dlg_unsaved_title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(&t.dlg_unsaved_msg);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, &t.btn_save_and_switch).clicked() {
+                            if let Some(draft) = self.view_draft.take() {
+                                let _ = self.controller.save_view_draft_blocking(&draft);
+                            } else if let Some(dirty_id) = self.live_view_dirty.take()
+                                && let Some(v) = self
+                                    .controller
+                                    .views
+                                    .iter()
+                                    .find(|v| v.id == dirty_id)
+                                    .cloned()
+                            {
+                                let _ = self
+                                    .controller
+                                    .save_view_draft_blocking(&ViewDraft::from_saved(&v));
+                            }
+                            self.pending_close_confirm = false;
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if ui.button(&t.btn_discard_and_switch).clicked() {
+                            self.view_draft = None;
+                            self.live_view_dirty = None;
+                            self.pending_close_confirm = false;
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if ui.button(&t.btn_cancel).clicked() {
+                            self.pending_close_confirm = false;
                         }
                     });
                 });
@@ -2547,6 +2657,14 @@ impl eframe::App for HikViewApp {
         }
 
         self.controller.poll_events();
+
+        if !self.allow_close
+            && ctx.input(|i| i.viewport().close_requested())
+            && (self.live_view_dirty.is_some() || self.view_draft.as_ref().is_some_and(|d| d.dirty))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_close_confirm = true;
+        }
 
         if let Some(key_err) = self.controller.key_error.clone() {
             let t = self.t();
