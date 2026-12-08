@@ -107,7 +107,7 @@ pub struct HikViewApp {
     nvr_form: Option<NvrFormState>,
     manual_form: Option<ManualCamFormState>,
     alias_form: Option<(Uuid, String, String)>,
-    settings_form: Option<(usize, RtspTransport)>,
+    settings_form: Option<(Option<Uuid>, usize, RtspTransport)>,
     view_draft: Option<ViewDraft>,
     selected_slot: Option<u8>,
     fullscreen_slot: Option<u8>,
@@ -348,6 +348,7 @@ impl HikViewApp {
                         }
                         if ui.button(&t.btn_settings).clicked() {
                             self.settings_form = Some((
+                                self.controller.settings.startup_view_id,
                                 self.controller.settings.max_active_streams,
                                 self.controller.settings.rtsp_transport,
                             ));
@@ -953,6 +954,23 @@ impl HikViewApp {
                     ui.add_space(10.0);
                     ui.label(&t.welcome_step_1);
                     ui.label(&t.welcome_step_2);
+                    let saved_views = self.controller.views.clone();
+                    if !saved_views.is_empty() {
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for v in &saved_views {
+                                let is_def = self.controller.settings.startup_view_id == Some(v.id);
+                                let lbl = if is_def {
+                                    format!("★ {} ({}ch)", v.name, v.layout.count())
+                                } else {
+                                    format!("{} ({}ch)", v.name, v.layout.count())
+                                };
+                                if colored_button(ui, &lbl, ACCENT_BLUE).clicked() {
+                                    self.switch_to_view(v.id);
+                                }
+                            }
+                        });
+                    }
                 });
             return;
         };
@@ -981,13 +999,61 @@ impl HikViewApp {
             self.controller.live_dirty = true;
         }
 
+        let views_list = self.controller.views.clone();
+        let startup_view_id = self.controller.settings.startup_view_id;
+        let is_default_view = startup_view_id == Some(view.id);
+
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(&view.name).size(15.0).strong());
+            let selected_label = if is_default_view {
+                format!("★ {}", view.name)
+            } else {
+                view.name.clone()
+            };
+            let mut next_view_id: Option<Uuid> = None;
+            egui::ComboBox::from_id_salt("live_view_selector")
+                .selected_text(egui::RichText::new(selected_label).size(14.0).strong())
+                .show_ui(ui, |ui| {
+                    for v in &views_list {
+                        let is_def = startup_view_id == Some(v.id);
+                        let item_label = if is_def {
+                            format!("★ {} ({}ch)", v.name, v.layout.count())
+                        } else {
+                            format!("{} ({}ch)", v.name, v.layout.count())
+                        };
+                        if ui.selectable_label(v.id == view.id, item_label).clicked()
+                            && v.id != view.id
+                        {
+                            next_view_id = Some(v.id);
+                        }
+                    }
+                });
+            if let Some(vid) = next_view_id {
+                self.switch_to_view(vid);
+            }
+
             status_pill(
                 ui,
                 &format!("{} {}", view.layout.count(), t.grid_suffix),
                 ACCENT_BLUE,
             );
+            if colored_small_button(
+                ui,
+                if is_default_view {
+                    &t.btn_is_default_view
+                } else {
+                    &t.btn_set_default_view
+                },
+                if is_default_view {
+                    STATUS_OK
+                } else {
+                    STATUS_WARN
+                },
+            )
+            .clicked()
+            {
+                let next = if is_default_view { None } else { Some(view.id) };
+                self.controller.set_startup_view(next, ctx);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if colored_button(ui, &t.btn_reload, ACCENT_BLUE).clicked() {
                     self.controller.live_dirty = true;
@@ -1686,10 +1752,12 @@ impl HikViewApp {
     }
 
     fn render_settings_dialog(&mut self, ctx: &egui::Context) {
-        let Some((mut max_streams, mut transport)) = self.settings_form.take() else {
+        let Some((mut startup_view_id, mut max_streams, mut transport)) = self.settings_form.take()
+        else {
             return;
         };
         let t = self.t();
+        let views_list = self.controller.views.clone();
         let current_lang = self.controller.settings.ui_language.clone();
         let lang_dir_display = self.i18n.dir().display().to_string();
         let lang_choices: Vec<(String, String)> = self
@@ -1731,6 +1799,29 @@ impl HikViewApp {
                             ui.small(&t.hint_language_dir);
                             ui.small(lang_dir_display);
                         });
+                        ui.end_row();
+
+                        ui.label(&t.label_startup_view);
+                        let startup_text = startup_view_id
+                            .and_then(|id| views_list.iter().find(|v| v.id == id))
+                            .map(|v| format!("{} ({}ch)", v.name, v.layout.count()))
+                            .unwrap_or_else(|| t.startup_view_none.clone());
+                        egui::ComboBox::from_id_salt("settings_startup_view_combo")
+                            .selected_text(startup_text)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut startup_view_id,
+                                    None,
+                                    &t.startup_view_none,
+                                );
+                                for v in &views_list {
+                                    ui.selectable_value(
+                                        &mut startup_view_id,
+                                        Some(v.id),
+                                        format!("{} ({}ch)", v.name, v.layout.count()),
+                                    );
+                                }
+                            });
                         ui.end_row();
 
                         ui.label(&t.label_max_streams);
@@ -1863,7 +1954,7 @@ impl HikViewApp {
                 ui.horizontal(|ui| {
                     if primary_button(ui, &t.btn_save_settings).clicked() {
                         let new_settings = AppSettings {
-                            startup_view_id: self.controller.settings.startup_view_id,
+                            startup_view_id,
                             max_active_streams: max_streams,
                             rtsp_transport: transport,
                             ui_language: self.controller.settings.ui_language.clone(),
@@ -1878,7 +1969,7 @@ impl HikViewApp {
             });
 
         if keep_open {
-            self.settings_form = Some((max_streams, transport));
+            self.settings_form = Some((startup_view_id, max_streams, transport));
         }
     }
 
