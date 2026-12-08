@@ -1033,6 +1033,9 @@ impl AppController {
         self.runtime.spawn(async move {
             match mgr.discover_device(device_id).await {
                 Ok(report) => {
+                    if !report.warnings.is_empty() {
+                        tracing::warn!(%device_id, warnings = ?report.warnings, "ISAPI discovery completed with warnings");
+                    }
                     let count = report.cameras.len();
                     let _ = tx.send(AppEvent::DiscoveryFinished {
                         device_id,
@@ -1046,6 +1049,7 @@ impl AppController {
                     }
                 }
                 Err(e) => {
+                    tracing::error!(%device_id, error = %e, "ISAPI discovery failed");
                     let _ = tx.send(AppEvent::ErrorMessage(format!("Discovery failed: {e}")));
                 }
             }

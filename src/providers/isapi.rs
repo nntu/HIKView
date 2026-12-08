@@ -294,8 +294,14 @@ impl IsapiClient {
 
         let streaming_channels = match self.get_streaming_channels().await {
             Ok(st) => st,
-            Err(ProviderError::Auth) => return Err(ProviderError::Auth),
-            Err(ProviderError::Permission) => return Err(ProviderError::Permission),
+            Err(ProviderError::Auth) if proxy_channels.as_ref().is_none_or(|c| c.is_empty()) => {
+                return Err(ProviderError::Auth);
+            }
+            Err(ProviderError::Permission)
+                if proxy_channels.as_ref().is_none_or(|c| c.is_empty()) =>
+            {
+                return Err(ProviderError::Permission);
+            }
             Err(err) => {
                 complete = false;
                 warnings.push(format!("Streaming/channels failed: {err}"));
@@ -435,6 +441,14 @@ impl IsapiClient {
         };
 
         let status = final_resp.status();
+        if status != StatusCode::OK {
+            tracing::warn!(
+                host = %self.endpoint.host,
+                path,
+                status = %status,
+                "ISAPI request returned non-OK HTTP status"
+            );
+        }
         match status {
             StatusCode::OK => {}
             StatusCode::UNAUTHORIZED => return Err(ProviderError::Auth),
