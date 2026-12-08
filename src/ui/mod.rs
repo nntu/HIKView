@@ -718,21 +718,48 @@ impl HikViewApp {
                             }
 
                             for cam in matching_cams {
-                                let avail_color = match cam.availability {
-                                    Availability::Available => STATUS_OK,
-                                    Availability::Unavailable => STATUS_ERR,
-                                    Availability::Unknown => STATUS_MUTED,
+                                let is_offline =
+                                    !cam.enabled || cam.availability == Availability::Unavailable;
+                                let (avail_icon, avail_color) = if !cam.enabled {
+                                    ("⊘", STATUS_ERR)
+                                } else {
+                                    match cam.availability {
+                                        Availability::Available => ("●", STATUS_OK),
+                                        Availability::Unavailable => ("✕", STATUS_ERR),
+                                        Availability::Unknown => ("◌", STATUS_MUTED),
+                                    }
                                 };
-                                let label =
-                                    format!("CH {}  {}", cam.channel_id, cam.display_name());
+                                let label_text = if !cam.enabled {
+                                    format!(
+                                        "CH {}  {} [DISABLED]",
+                                        cam.channel_id,
+                                        cam.display_name()
+                                    )
+                                } else if cam.availability == Availability::Unavailable {
+                                    format!(
+                                        "CH {}  {} [OFFLINE]",
+                                        cam.channel_id,
+                                        cam.display_name()
+                                    )
+                                } else {
+                                    format!("CH {}  {}", cam.channel_id, cam.display_name())
+                                };
+                                let label_rich = if is_offline {
+                                    egui::RichText::new(label_text)
+                                        .color(egui::Color32::from_rgb(235, 115, 115))
+                                } else {
+                                    egui::RichText::new(label_text).color(TEXT_PRIMARY)
+                                };
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("●").size(10.0).color(avail_color),
+                                        egui::RichText::new(avail_icon)
+                                            .size(10.5)
+                                            .color(avail_color),
                                     );
                                     let resp = ui.dnd_drag_source(
                                         ui.make_persistent_id(("cam_drag", cam.id)),
                                         DragPayload::Camera(cam.id),
-                                        |ui| ui.selectable_label(false, label),
+                                        |ui| ui.selectable_label(false, label_rich),
                                     );
                                     if in_editor
                                         && resp.response.clicked()
@@ -896,12 +923,25 @@ impl HikViewApp {
             );
             cell_ui.set_clip_rect(cell_rect);
 
+            let slot_cam = slot
+                .as_ref()
+                .and_then(|s| s.camera_id)
+                .and_then(|cid| cameras.get(&cid));
+            let cam_offline =
+                slot_cam.is_some_and(|c| !c.enabled || c.availability == Availability::Unavailable);
+
             let frame = egui::Frame::NONE
-                .fill(BG_SURFACE)
+                .fill(if cam_offline {
+                    egui::Color32::from_rgb(36, 20, 24)
+                } else {
+                    BG_SURFACE
+                })
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(8))
                 .stroke(if is_selected {
                     Stroke::new(2.0, ACCENT_BLUE)
+                } else if cam_offline {
+                    Stroke::new(1.0, STATUS_ERR)
                 } else {
                     Stroke::new(1.0, BORDER_SUBTLE)
                 });
@@ -933,15 +973,23 @@ impl HikViewApp {
                 });
 
                 ui.add_space(4.0);
-                let (cam_label, is_empty) = match slot.as_ref().and_then(|s| s.camera_id) {
-                    Some(cid) => (
-                        cameras
-                            .get(&cid)
-                            .map(|c| format!("CH {} · {}", c.channel_id, c.display_name()))
-                            .unwrap_or_else(|| format!("{} {cid}", t.missing_camera)),
-                        false,
-                    ),
-                    None => (t.drop_or_click_cam.to_string(), true),
+                let (cam_label, cam_color) = match slot.as_ref().and_then(|s| s.camera_id) {
+                    Some(cid) => match cameras.get(&cid) {
+                        Some(c) if !c.enabled => (
+                            format!("⊘ CH {} · {} [DISABLED]", c.channel_id, c.display_name()),
+                            egui::Color32::from_rgb(235, 115, 115),
+                        ),
+                        Some(c) if c.availability == Availability::Unavailable => (
+                            format!("✕ CH {} · {} [OFFLINE]", c.channel_id, c.display_name()),
+                            egui::Color32::from_rgb(235, 115, 115),
+                        ),
+                        Some(c) => (
+                            format!("● CH {} · {}", c.channel_id, c.display_name()),
+                            TEXT_PRIMARY,
+                        ),
+                        None => (format!("{} {cid}", t.missing_camera), STATUS_WARN),
+                    },
+                    None => (t.drop_or_click_cam.to_string(), TEXT_MUTED),
                 };
 
                 ui.dnd_drag_source(
@@ -949,12 +997,8 @@ impl HikViewApp {
                     DragPayload::Slot(pos),
                     |ui| {
                         ui.add(
-                            egui::Label::new(egui::RichText::new(cam_label).color(if is_empty {
-                                TEXT_MUTED
-                            } else {
-                                TEXT_PRIMARY
-                            }))
-                            .truncate(),
+                            egui::Label::new(egui::RichText::new(cam_label).color(cam_color))
+                                .truncate(),
                         );
                     },
                 );
@@ -1282,26 +1326,38 @@ impl HikViewApp {
                             self.controller.live_dirty = true;
                         }
                     } else {
+                        if matches!(
+                            status,
+                            SlotStatus::CameraUnavailable(_) | SlotStatus::MediaLibraryMissing(_)
+                        ) {
+                            ui.painter().rect_filled(
+                                tile_rect,
+                                0.0,
+                                egui::Color32::from_rgb(34, 16, 20),
+                            );
+                        }
                         ui.scope_builder(egui::UiBuilder::new().max_rect(tile_rect), |ui| {
                             ui.centered_and_justified(|ui| {
-                                let msg = match status {
+                                let (msg, msg_color) = match status {
                                     SlotStatus::Empty => {
-                                        format!("{cam_title}\n{}", t.slot_empty_body)
+                                        (format!("{cam_title}\n{}", t.slot_empty_body), TEXT_MUTED)
                                     }
-                                    SlotStatus::CameraUnavailable(ref r) => {
-                                        format!("{cam_title}\n{r}")
-                                    }
-                                    SlotStatus::BudgetExceeded => {
-                                        format!("{cam_title}\n{}", t.slot_budget_body)
-                                    }
+                                    SlotStatus::CameraUnavailable(ref r) => (
+                                        format!("✕ {cam_title}\n[OFFLINE] {r}"),
+                                        egui::Color32::from_rgb(240, 115, 115),
+                                    ),
+                                    SlotStatus::BudgetExceeded => (
+                                        format!("{cam_title}\n{}", t.slot_budget_body),
+                                        STATUS_WARN,
+                                    ),
                                     SlotStatus::MediaLibraryMissing(ref e) => {
-                                        format!("{cam_title}\n{e}")
+                                        (format!("⚠ {cam_title}\n{e}"), STATUS_ERR)
                                     }
                                     SlotStatus::Active(_) => {
-                                        format!("{cam_title}\n{}", t.slot_connecting)
+                                        (format!("{cam_title}\n{}", t.slot_connecting), TEXT_MUTED)
                                     }
                                 };
-                                ui.label(egui::RichText::new(msg).size(12.0).color(TEXT_MUTED));
+                                ui.label(egui::RichText::new(msg).size(12.0).color(msg_color));
                             });
                         });
                     }
