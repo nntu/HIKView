@@ -36,6 +36,7 @@ pub struct StreamDebugMetric {
     pub codec: String,
     pub resolution: String,
     pub fps: f64,
+    pub bitrate_kbps: i64,
     pub frames_rendered: u64,
     pub connect_ms: Option<u64>,
 }
@@ -56,6 +57,7 @@ struct LiveSession {
     frames_in_window: u64,
     window_started_at: Instant,
     fps: f64,
+    bitrate_kbps: i64,
     video_codec: String,
     video_res: String,
     hwdec_current: String,
@@ -115,6 +117,18 @@ impl LiveManager {
         self.sessions.get(key).map(|s| s.tile.texture_id())
     }
 
+    /// Returns `(resolution, fps, bitrate_kbps, hwdec)` for a live session.
+    pub fn session_overlay_info(&self, key: &StreamKey) -> Option<(&str, f64, i64, &str)> {
+        self.sessions.get(key).map(|s| {
+            (
+                s.video_res.as_str(),
+                s.fps,
+                s.bitrate_kbps,
+                s.hwdec_current.as_str(),
+            )
+        })
+    }
+
     pub fn diagnostics_snapshot(&self) -> DiagnosticsSnapshot {
         DiagnosticsSnapshot::from_states(self.sessions.values().map(|s| &s.health.state))
     }
@@ -131,6 +145,7 @@ impl LiveManager {
                 codec: s.video_codec.clone(),
                 resolution: s.video_res.clone(),
                 fps: s.fps,
+                bitrate_kbps: s.bitrate_kbps,
                 frames_rendered: s.frames_rendered,
                 connect_ms: s.first_frame_ms,
             })
@@ -340,6 +355,7 @@ impl LiveManager {
             frames_in_window: 0,
             window_started_at: now,
             fps: 0.0,
+            bitrate_kbps: 0,
             video_codec: "-".to_string(),
             video_res: "-".to_string(),
             hwdec_current: "pending".to_string(),
@@ -428,6 +444,9 @@ impl LiveManager {
                     let win_elapsed = session.window_started_at.elapsed();
                     if win_elapsed >= Duration::from_secs(5) {
                         session.fps = session.frames_in_window as f64 / win_elapsed.as_secs_f64();
+                        if let Some(bps) = session.core.get_property_i64("video-bitrate") {
+                            session.bitrate_kbps = bps / 1000;
+                        }
                         session.frames_in_window = 0;
                         session.window_started_at = now_inst;
                     }
