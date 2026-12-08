@@ -564,7 +564,7 @@ impl MpvRenderContext {
             h: height,
             internal_format: 0,
         };
-        let mut flip_y: c_int = 1;
+        let mut flip_y: c_int = 0;
         let mut params = [
             MpvRenderParam {
                 param_type: MPV_RENDER_PARAM_OPENGL_FBO,
