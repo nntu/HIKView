@@ -1029,14 +1029,17 @@ impl HikViewApp {
         let rows = cols;
         let spacing = 2.0_f32;
         let bottom_bar_h = 34.0_f32;
+        let grid_h = (avail.y - bottom_bar_h).max(100.0);
+        let grid_w = avail.x.max(120.0);
+        let cell_outer_w = ((grid_w - spacing * (cols as f32 - 1.0)) / cols as f32)
+            .floor()
+            .max(80.0);
+        let cell_outer_h = ((grid_h - spacing * (rows as f32 - 1.0)) / rows as f32)
+            .floor()
+            .max(64.0);
         let frame_pad = 4.0_f32; // Margin::same(1)*2 + Stroke 1*2
-        let tile_w = (((avail.x - spacing * (cols as f32 - 1.0)) / cols as f32) - frame_pad)
-            .floor()
-            .max(100.0);
-        let tile_h = (((avail.y - bottom_bar_h - spacing * (rows as f32 - 1.0)) / rows as f32)
-            - frame_pad)
-            .floor()
-            .max(76.0);
+        let tile_w = (cell_outer_w - frame_pad).max(64.0);
+        let tile_h = (cell_outer_h - frame_pad).max(56.0);
         let video_w = tile_w.max(64.0) as i32;
         let video_h = (tile_h - 22.0).max(48.0) as i32;
         let due_reconnect = self.live.tick_and_render(ctx, frame, video_w, video_h);
@@ -1044,35 +1047,47 @@ impl HikViewApp {
             self.controller.live_dirty = true;
         }
 
+        let (grid_rect, _) =
+            ui.allocate_exact_size(egui::vec2(grid_w, grid_h), egui::Sense::hover());
+
         if let Some(fs_pos) = self.fullscreen_slot {
             let slot_cam = view
                 .slots
                 .iter()
                 .find(|s| s.position == fs_pos)
                 .and_then(|s| s.camera_id);
-            self.render_live_tile(
-                ui, ctx, fs_pos, slot_cam, tile_w, tile_h, true, devices, cameras,
-            );
+            let cell_rect =
+                egui::Rect::from_min_size(grid_rect.min, egui::vec2(cell_outer_w, cell_outer_h));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(cell_rect), |ui| {
+                ui.set_clip_rect(cell_rect);
+                self.render_live_tile(
+                    ui, ctx, fs_pos, slot_cam, tile_w, tile_h, true, devices, cameras,
+                );
+            });
         } else {
             let total = view.layout.count() as usize;
-            egui::Grid::new("live_video_grid")
-                .spacing([spacing, spacing])
-                .show(ui, |ui| {
-                    for idx in 0..total {
-                        let pos = idx as u8;
-                        let slot_cam = view
-                            .slots
-                            .iter()
-                            .find(|s| s.position == pos)
-                            .and_then(|s| s.camera_id);
-                        self.render_live_tile(
-                            ui, ctx, pos, slot_cam, tile_w, tile_h, false, devices, cameras,
-                        );
-                        if (idx + 1) % cols == 0 {
-                            ui.end_row();
-                        }
-                    }
+            for idx in 0..total {
+                let pos = idx as u8;
+                let col = idx % cols;
+                let row = idx / cols;
+                let min_x = grid_rect.left() + (col as f32) * (cell_outer_w + spacing);
+                let min_y = grid_rect.top() + (row as f32) * (cell_outer_h + spacing);
+                let cell_rect = egui::Rect::from_min_size(
+                    egui::pos2(min_x, min_y),
+                    egui::vec2(cell_outer_w, cell_outer_h),
+                );
+                let slot_cam = view
+                    .slots
+                    .iter()
+                    .find(|s| s.position == pos)
+                    .and_then(|s| s.camera_id);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(cell_rect), |ui| {
+                    ui.set_clip_rect(cell_rect);
+                    self.render_live_tile(
+                        ui, ctx, pos, slot_cam, tile_w, tile_h, false, devices, cameras,
+                    );
                 });
+            }
         }
 
         // iVMS-4200 style compact bottom toolbar under the video grid
@@ -1239,16 +1254,23 @@ impl HikViewApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    let compact = w < 260.0;
                                     if matches!(status, SlotStatus::Active(_)) {
+                                        let full_lbl =
+                                            if compact { "⛶" } else { t.btn_full.as_str() };
                                         if !is_fullscreen
-                                            && colored_small_button(ui, &t.btn_full, ACCENT_BLUE)
+                                            && colored_small_button(ui, full_lbl, ACCENT_BLUE)
+                                                .on_hover_text(&t.btn_full)
                                                 .clicked()
                                         {
                                             self.fullscreen_slot = Some(pos);
                                             self.controller.live_dirty = true;
                                         }
+                                        let play_lbl =
+                                            if compact { "▶" } else { t.btn_play.as_str() };
                                         if let Some(cid) = camera_id
-                                            && colored_small_button(ui, &t.btn_play, STATUS_OK)
+                                            && colored_small_button(ui, play_lbl, STATUS_OK)
+                                                .on_hover_text(&t.btn_play)
                                                 .clicked()
                                         {
                                             self.enter_playback(cid, devices, cameras, ctx, false);
@@ -1262,31 +1284,45 @@ impl HikViewApp {
                                                     crate::core::ResolvedQuality::Main => "MAIN",
                                                     crate::core::ResolvedQuality::Sub => "SUB",
                                                 };
-                                                let (badge, color) = match state {
+                                                let (badge, color, tip) = match state {
                                                     StreamLifecycleState::Playing {
                                                         hwdec, ..
                                                     } => (
-                                                        format!("LIVE · {q_tag} · {hwdec}"),
+                                                        format!("LIVE · {q_tag}"),
                                                         STATUS_OK,
+                                                        format!("LIVE · {q_tag} · {hwdec}"),
                                                     ),
                                                     StreamLifecycleState::Stale {
                                                         last_frame_ms,
                                                     } => (
                                                         format!("STALE @{last_frame_ms}ms"),
                                                         STATUS_WARN,
+                                                        format!("STALE @{last_frame_ms}ms"),
                                                     ),
-                                                    StreamLifecycleState::AuthError(_) => {
-                                                        (t.slot_auth_err.to_string(), STATUS_ERR)
-                                                    }
+                                                    StreamLifecycleState::AuthError(_) => (
+                                                        t.slot_auth_err.to_string(),
+                                                        STATUS_ERR,
+                                                        t.slot_auth_err.to_string(),
+                                                    ),
                                                     StreamLifecycleState::Reconnecting {
                                                         attempt,
                                                         ..
-                                                    } => (format!("RETRY #{attempt}"), STATUS_WARN),
-                                                    other => {
-                                                        (other.label().to_string(), ACCENT_BLUE)
-                                                    }
+                                                    } => (
+                                                        format!("RETRY #{attempt}"),
+                                                        STATUS_WARN,
+                                                        format!("RETRY #{attempt}"),
+                                                    ),
+                                                    other => (
+                                                        other.label().to_string(),
+                                                        ACCENT_BLUE,
+                                                        other.label().to_string(),
+                                                    ),
                                                 };
-                                                status_pill(ui, &badge, color);
+                                                ui.scope(|ui| {
+                                                    status_pill(ui, &badge, color);
+                                                })
+                                                .response
+                                                .on_hover_text(tip);
                                             }
                                         }
                                         SlotStatus::Empty => {
