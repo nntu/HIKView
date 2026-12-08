@@ -8,7 +8,7 @@
 
 | Gate | Scope | Status | Notes |
 |---|---|---|---|
-| **G0 Technical POC** | `eframe`/`glow` + `libmpv` 1/4/9/16 RTSP, HW decode, texture path, clean shutdown, ISAPI discovery/playback seek test | `IN PROGRESS` | `media_poc` & `isapi_poc` compiled & unit-tested; `build.ps1` + `libs\libmpv-2.dll` verified on Windows x64 MSVC; pending live NVR/RTSP hardware runtime test |
+| **G0 Technical POC** | `eframe`/`glow` + `libmpv` 1/4/9/16 RTSP, HW decode, texture path, clean shutdown, ISAPI discovery/playback seek test | `IN PROGRESS` | `media_poc` verified on 2 real NVRs (`10.141.7.200` & `.201`) with H.264 & H.265 (`hwdec=d3d11va-copy`, 3.7–4.0% proc CPU for 11 active streams); pending formal `isapi_poc` playback seek log |
 | **G1 Core** | Multi-NVR CRUD, test connection, ISAPI discovery, Camera Registry/reconcile, offline Device Tree, SQLite + AES-256-GCM | `PASS (Mock/Unit)` | Implemented `security/`, `storage/` (repositories + DB worker + Backup API), `providers/` (ISAPI Digest/XML + manual), `devices/`, `app.rs`, `ui/`; 19/19 tests pass; live NVR test pending hardware |
 | **G2 Live** | Saved Views CRUD, draft editor 1/4/9/16, drag/drop/swap/resize, stream diff/budget, fullscreen, adaptive Main/Sub, reconnect, diagnostics | `PASS (Mock/Unit)` | Implemented `views/`, `live/` (`registry`, `reconnect`, `manager`), View Editor + Live Grid UI; 25/25 tests pass; live multi-NVR RTSP runtime test pending hardware |
 | **G3 Playback** | Single-camera Playback from Saved View, calendar, 24h DST-aware timeline, ISAPI search/seek, gap/error states, Live ↔ Playback restore | `PASS (Mock/Unit)` | Implemented `playback/` (`timeline`, `search` TTL cache, `manager` debounced seek) + Playback UI; 29/29 tests pass; live NVR playback seek pending hardware |
@@ -21,10 +21,10 @@
 ### G0: Technical POC
 - [x] Minimal Cargo project scaffolded (`Cargo.toml`, `rust-toolchain.toml`, `migrations/`, `config/example.json`)
 - [x] `examples/media_poc.rs` implemented & compiled (`egui`/`glow` + dynamic `libmpv` FFI, runtime credentials, clean GL teardown)
-- [ ] Runtime verification with `libmpv` installed (`brew install mpv`) and 1 / 4 / 9 / 16+ concurrent RTSP streams (H.264/H.265)
-- [ ] Verified actual hardware decode (`hwdec-current`) and GL texture path
+- [x] Runtime verification with `libmpv` on Windows x64 (`Intel UHD Graphics 770`) across `1 / 4 / 9 / 16 / 25` RTSP slots on 2 real NVRs (`10.141.7.200` & `10.141.7.201`, `Sub`, TCP, mixed H.264 & H.265)
+- [x] Verified actual hardware decode (`hwdec-current = d3d11va-copy`), GL texture path, CPU (`0.6%–4.0%` avg), and RAM (`213–865 MB`) in [benchmark.md](./benchmark.md)
 - [ ] Verified ISAPI discovery (`deviceInfo`, `InputProxy`, `Streaming/channels`) and playback search/seek on real NVR (or documented mock/blocker)
-- [ ] Baseline benchmarks recorded in [benchmark.md](./benchmark.md)
+- [x] Baseline benchmarks recorded in [benchmark.md](./benchmark.md) (CPU/RAM telemetry added for next pass)
 
 ### G1: Core
 - [x] SQLite migrations, `PRAGMA foreign_keys=ON`, WAL mode, single DB worker (`DbWorker` + `Backup`)
