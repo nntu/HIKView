@@ -9,10 +9,11 @@ const LOGO_PNG: &[u8] = include_bytes!("../../assets/logo.png");
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate};
 use eframe::egui::{self, CornerRadius, Margin, Stroke};
+use eframe::glow::{self, HasContext};
 use secrecy::SecretString;
 use uuid::Uuid;
 
@@ -128,11 +129,15 @@ pub struct HikViewApp {
     security_confirm_pw: String,
     security_feedback: Option<(bool, String)>,
     i18n: i18n::LanguageRegistry,
+    debug_enabled: bool,
+    show_debug_window: bool,
+    gl_info: Option<String>,
+    last_debug_log_at: Instant,
     theme_applied: bool,
 }
 
 impl HikViewApp {
-    pub fn new(controller: AppController) -> Self {
+    pub fn new(controller: AppController, debug_enabled: bool) -> Self {
         Self {
             controller,
             live: LiveManager::new(),
@@ -165,6 +170,10 @@ impl HikViewApp {
             security_confirm_pw: String::new(),
             security_feedback: None,
             i18n: i18n::LanguageRegistry::load_default_and_disk(),
+            debug_enabled,
+            show_debug_window: false,
+            gl_info: None,
+            last_debug_log_at: Instant::now(),
             theme_applied: false,
         }
     }
@@ -365,6 +374,11 @@ impl HikViewApp {
                         RtspTransport::Udp => "RTSP/UDP",
                     };
                     status_pill(ui, transport, STATUS_MUTED);
+                    if self.debug_enabled
+                        && colored_small_button(ui, "DEBUG", STATUS_WARN).clicked()
+                    {
+                        self.show_debug_window = !self.show_debug_window;
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1244,10 +1258,17 @@ impl HikViewApp {
                                     match &status {
                                         SlotStatus::Active(key) => {
                                             if let Some(state) = self.live.session_state(key) {
+                                                let q_tag = match key.quality {
+                                                    crate::core::ResolvedQuality::Main => "MAIN",
+                                                    crate::core::ResolvedQuality::Sub => "SUB",
+                                                };
                                                 let (badge, color) = match state {
                                                     StreamLifecycleState::Playing {
                                                         hwdec, ..
-                                                    } => (format!("LIVE · {hwdec}"), STATUS_OK),
+                                                    } => (
+                                                        format!("LIVE · {q_tag} · {hwdec}"),
+                                                        STATUS_OK,
+                                                    ),
                                                     StreamLifecycleState::Stale {
                                                         last_frame_ms,
                                                     } => (
@@ -2301,7 +2322,39 @@ impl eframe::App for HikViewApp {
                 self.logo_tex =
                     Some(ctx.load_texture("hikview_logo", img, egui::TextureOptions::LINEAR));
             }
+            if let Some(gl) = frame.gl() {
+                // SAFETY: Active GL thread in eframe `ui()`.
+                let (vendor, renderer, version) = unsafe {
+                    (
+                        gl.get_parameter_string(glow::VENDOR),
+                        gl.get_parameter_string(glow::RENDERER),
+                        gl.get_parameter_string(glow::VERSION),
+                    )
+                };
+                let info = format!("{vendor} | {renderer} | {version}");
+                if self.debug_enabled {
+                    tracing::info!(
+                        gl = %info,
+                        nvrs = self.controller.tree.len(),
+                        cameras = self.controller.cameras_by_id.len(),
+                        views = self.controller.views.len(),
+                        max_active_streams = self.controller.settings.max_active_streams,
+                        rtsp_transport = self.controller.settings.rtsp_transport.as_str(),
+                        ui_language = %self.controller.settings.ui_language,
+                        "HikView debug environment snapshot"
+                    );
+                }
+                self.gl_info = Some(info);
+            }
             self.theme_applied = true;
+        }
+
+        if self.debug_enabled && self.last_debug_log_at.elapsed() >= Duration::from_secs(10) {
+            self.last_debug_log_at = Instant::now();
+            self.log_debug_snapshot();
+        }
+        if self.debug_enabled && self.show_debug_window {
+            self.render_debug_window(&ctx);
         }
 
         self.controller.poll_events();
@@ -2413,6 +2466,137 @@ impl eframe::App for HikViewApp {
 }
 
 impl HikViewApp {
+    fn log_debug_snapshot(&self) {
+        let snap = self.live.diagnostics_snapshot();
+        let metrics = self.live.session_metrics();
+        tracing::info!(
+            active = snap.active_streams,
+            playing = snap.playing_streams,
+            stale = snap.stale_streams,
+            reconnecting = snap.reconnecting_streams,
+            auth_err = snap.auth_error_streams,
+            nvrs = self.controller.tree.len(),
+            cameras = self.controller.cameras_by_id.len(),
+            views = self.controller.views.len(),
+            "HikView periodic debug telemetry"
+        );
+        for m in metrics {
+            tracing::debug!(
+                slots = ?m.slots,
+                url = %m.url,
+                state = %m.state,
+                codec = %m.codec,
+                res = %m.resolution,
+                hwdec = %m.hwdec,
+                fps = format_args!("{:.1}", m.fps),
+                frames = m.frames_rendered,
+                connect_ms = ?m.connect_ms,
+                "Stream telemetry"
+            );
+        }
+    }
+
+    fn render_debug_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_debug_window;
+        let snap = self.live.diagnostics_snapshot();
+        let metrics = self.live.session_metrics();
+
+        egui::Window::new("Debug Telemetry")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(700.0)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "v{APP_VERSION} ({}/{})",
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    ));
+                    ui.separator();
+                    if let Some(gl) = &self.gl_info {
+                        ui.small(format!("GL: {gl}"));
+                    }
+                });
+                if let Some(err) = self.live.lib_error() {
+                    ui.colored_label(STATUS_ERR, format!("libmpv: {err}"));
+                } else {
+                    ui.small("libmpv: loaded OK");
+                }
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    status_pill(
+                        ui,
+                        &format!(
+                            "Active: {}/{}",
+                            snap.active_streams, self.controller.settings.max_active_streams
+                        ),
+                        ACCENT_BLUE,
+                    );
+                    status_pill(ui, &format!("Playing: {}", snap.playing_streams), STATUS_OK);
+                    status_pill(ui, &format!("Stale: {}", snap.stale_streams), STATUS_WARN);
+                    status_pill(
+                        ui,
+                        &format!("Retry: {}", snap.reconnecting_streams),
+                        STATUS_WARN,
+                    );
+                    status_pill(
+                        ui,
+                        &format!("AuthErr: {}", snap.auth_error_streams),
+                        STATUS_ERR,
+                    );
+                    if colored_small_button(ui, "Log Snapshot Now", ACCENT_BLUE).clicked() {
+                        self.log_debug_snapshot();
+                    }
+                });
+                ui.add_space(6.0);
+
+                if metrics.is_empty() {
+                    ui.label(egui::RichText::new("No active live streams.").color(TEXT_MUTED));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("debug_telemetry_grid")
+                                .num_columns(7)
+                                .striped(true)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    for h in [
+                                        "Slots",
+                                        "State",
+                                        "Codec",
+                                        "Res",
+                                        "hwdec",
+                                        "FPS / Frames",
+                                        "Connect",
+                                    ] {
+                                        ui.strong(h);
+                                    }
+                                    ui.end_row();
+                                    for m in &metrics {
+                                        ui.label(format!("{:?}", m.slots));
+                                        ui.label(&m.state);
+                                        ui.label(&m.codec);
+                                        ui.label(&m.resolution);
+                                        ui.label(&m.hwdec);
+                                        ui.label(format!(
+                                            "{:.1} fps ({})",
+                                            m.fps, m.frames_rendered
+                                        ));
+                                        ui.label(
+                                            m.connect_ms
+                                                .map(|ms| format!("{ms}ms"))
+                                                .unwrap_or_else(|| "-".to_string()),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+            });
+        self.show_debug_window = open;
+    }
+
     fn render_device_mgmt_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let t = self.t();
         let tree_snapshot = self.controller.tree.clone();

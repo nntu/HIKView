@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use secrecy::{ExposeSecret, SecretString};
@@ -12,6 +12,7 @@ use crate::core::{
     Availability, Camera, Device, ResolvedQuality, RtspTransport, View, format_host_authority,
     percent_encode_userinfo, redact_url_userinfo,
 };
+use crate::diagnostics::DiagnosticsSnapshot;
 use crate::live::reconnect::{StreamHealthTracker, StreamLifecycleState};
 use crate::live::registry::{StreamKey, reconcile_desired_streams};
 use crate::media::mpv::{MpvCore, MpvEndFileEvent, MpvLibrary, MpvRenderContext};
@@ -26,6 +27,19 @@ pub enum SlotStatus {
     Active(StreamKey),
 }
 
+#[derive(Debug, Clone)]
+pub struct StreamDebugMetric {
+    pub url: String,
+    pub slots: Vec<u8>,
+    pub state: String,
+    pub hwdec: String,
+    pub codec: String,
+    pub resolution: String,
+    pub fps: f64,
+    pub frames_rendered: u64,
+    pub connect_ms: Option<u64>,
+}
+
 struct LiveSession {
     // Field order matters: `render_ctx` MUST drop before `core`.
     render_ctx: MpvRenderContext,
@@ -36,6 +50,15 @@ struct LiveSession {
     redacted_url: String,
     rtsp_transport: RtspTransport,
     next_retry_at: Option<Instant>,
+    opened_at: Instant,
+    first_frame_ms: Option<u64>,
+    frames_rendered: u64,
+    frames_in_window: u64,
+    window_started_at: Instant,
+    fps: f64,
+    video_codec: String,
+    video_res: String,
+    hwdec_current: String,
 }
 
 pub struct LiveManager {
@@ -90,6 +113,30 @@ impl LiveManager {
 
     pub fn session_texture_id(&self, key: &StreamKey) -> Option<egui::TextureId> {
         self.sessions.get(key).map(|s| s.tile.texture_id())
+    }
+
+    pub fn diagnostics_snapshot(&self) -> DiagnosticsSnapshot {
+        DiagnosticsSnapshot::from_states(self.sessions.values().map(|s| &s.health.state))
+    }
+
+    pub fn session_metrics(&self) -> Vec<StreamDebugMetric> {
+        let mut list: Vec<StreamDebugMetric> = self
+            .sessions
+            .values()
+            .map(|s| StreamDebugMetric {
+                url: s.redacted_url.clone(),
+                slots: s.owners.iter().copied().collect(),
+                state: s.health.state.label().to_string(),
+                hwdec: s.hwdec_current.clone(),
+                codec: s.video_codec.clone(),
+                resolution: s.video_res.clone(),
+                fps: s.fps,
+                frames_rendered: s.frames_rendered,
+                connect_ms: s.first_frame_ms,
+            })
+            .collect();
+        list.sort_by_key(|m| m.slots.first().copied().unwrap_or(u8::MAX));
+        list
     }
 
     fn now_ms(&self) -> u64 {
@@ -277,6 +324,7 @@ impl LiveManager {
             next_retry_at = delay.map(|d| Instant::now() + d);
         }
 
+        let now = Instant::now();
         Ok(LiveSession {
             render_ctx,
             core,
@@ -286,6 +334,15 @@ impl LiveManager {
             redacted_url,
             rtsp_transport,
             next_retry_at,
+            opened_at: now,
+            first_frame_ms: None,
+            frames_rendered: 0,
+            frames_in_window: 0,
+            window_started_at: now,
+            fps: 0.0,
+            video_codec: "-".to_string(),
+            video_res: "-".to_string(),
+            hwdec_current: "pending".to_string(),
         })
     }
 
@@ -344,6 +401,36 @@ impl LiveManager {
                         .core
                         .get_property_string("hwdec-current")
                         .unwrap_or_else(|| "none".to_string());
+                    session.frames_rendered += 1;
+                    session.frames_in_window += 1;
+                    session.hwdec_current = hwdec.clone();
+                    if session.first_frame_ms.is_none() {
+                        let ms = session.opened_at.elapsed().as_millis() as u64;
+                        let codec = session
+                            .core
+                            .get_property_string("video-codec")
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let vw = session.core.get_property_i64("width").unwrap_or(0);
+                        let vh = session.core.get_property_i64("height").unwrap_or(0);
+                        session.first_frame_ms = Some(ms);
+                        session.video_codec = codec.clone();
+                        session.video_res = format!("{vw}x{vh}");
+                        tracing::info!(
+                            url = %session.redacted_url,
+                            connect_ms = ms,
+                            codec = %codec,
+                            width = vw,
+                            height = vh,
+                            hwdec = %hwdec,
+                            "Live stream first frame rendered"
+                        );
+                    }
+                    let win_elapsed = session.window_started_at.elapsed();
+                    if win_elapsed >= Duration::from_secs(5) {
+                        session.fps = session.frames_in_window as f64 / win_elapsed.as_secs_f64();
+                        session.frames_in_window = 0;
+                        session.window_started_at = now_inst;
+                    }
                     session
                         .health
                         .on_frame_presented(session.health.generation, now_ms, &hwdec);

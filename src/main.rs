@@ -95,13 +95,14 @@ fn attach_or_alloc_console() -> Option<Mutex<std::fs::File>> {
     None
 }
 
-fn init_logging() -> Option<PathBuf> {
+fn init_logging() -> (Option<PathBuf>, bool) {
     let data_dir = resolve_data_dir();
     let ini = load_logging_ini(&data_dir);
     let ini_path = ini.as_ref().map(|(p, _)| p.clone());
     let ini_cfg = ini.map(|(_, c)| c).unwrap_or_default();
+    let debug_enabled = ini_cfg.debug;
 
-    let console = if ini_cfg.debug {
+    let console = if debug_enabled {
         attach_or_alloc_console()
     } else {
         None
@@ -139,13 +140,17 @@ fn init_logging() -> Option<PathBuf> {
         .with_ansi(false)
         .init();
 
-    ini_path
+    (ini_path, debug_enabled)
 }
 
 fn main() -> eframe::Result<()> {
-    let ini_path = init_logging();
+    let (ini_path, debug_enabled) = init_logging();
     tracing::info!(
         version = env!("HIKVIEW_FULL_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        debug = debug_enabled,
+        data_dir = %resolve_data_dir().display(),
         config_ini = ?ini_path,
         "HikView starting"
     );
@@ -180,6 +185,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         &app_title,
         options,
-        Box::new(|_cc| Ok(Box::new(HikViewApp::new(controller)))),
+        Box::new(move |_cc| Ok(Box::new(HikViewApp::new(controller, debug_enabled)))),
     )
 }
