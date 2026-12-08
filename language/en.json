@@ -14,6 +14,7 @@
   "btn_about": "About",
   "tab_main_view": "Main View",
   "tab_device_mgmt": "Device Management",
+  "tab_analytics": "Analytics",
   "col_nvr_name": "NVR Name",
   "col_address": "Address / IP",
   "col_ports": "Ports (HTTP / RTSP)",

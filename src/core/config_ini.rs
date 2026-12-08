@@ -160,6 +160,75 @@ pub fn update_ui_language_ini_content(content: &str, lang: &str) -> String {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryIniConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub retention_days: u64,
+}
+
+impl Default for TelemetryIniConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: 30,
+            retention_days: 7,
+        }
+    }
+}
+
+/// Parses `[telemetry]` `enabled`, `interval_secs`, `retention_days` from an INI string.
+pub fn parse_telemetry_ini(content: &str) -> TelemetryIniConfig {
+    let mut cfg = TelemetryIniConfig::default();
+    let mut section = String::new();
+    for raw_line in content.lines() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        if section == "telemetry"
+            && let Some((key, val)) = line.split_once('=')
+        {
+            let key = key.trim().to_ascii_lowercase();
+            let val = val.trim().trim_matches('"').trim_matches('\'');
+            match key.as_str() {
+                "enabled" => {
+                    cfg.enabled = val.eq_ignore_ascii_case("true")
+                        || val == "1"
+                        || val.eq_ignore_ascii_case("yes");
+                }
+                "interval_secs" => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        cfg.interval_secs = v.clamp(5, 3600);
+                    }
+                }
+                "retention_days" => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        cfg.retention_days = v.clamp(1, 365);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+pub fn load_telemetry_ini(data_dir: &Path) -> TelemetryIniConfig {
+    for path in find_config_ini_candidates(data_dir) {
+        if path.is_file()
+            && let Ok(content) = std::fs::read_to_string(&path)
+        {
+            return parse_telemetry_ini(&content);
+        }
+    }
+    TelemetryIniConfig::default()
+}
+
 pub fn save_ui_language_ini(data_dir: &Path, lang: &str) -> Result<PathBuf, std::io::Error> {
     let candidates = find_config_ini_candidates(data_dir);
     let target = candidates

@@ -28,7 +28,7 @@ use crate::playback::manager::{PlaybackManager, PlaybackState};
 use crate::playback::search::{CalendarCache, CalendarCacheKey};
 use crate::playback::timeline::LocalDayWindow;
 use crate::providers::manual::ManualChannelSpec;
-use crate::storage::repositories::CryptoMode;
+use crate::storage::repositories::{CameraEvaluationSummary, CryptoMode, SystemTrafficSummary};
 use crate::ui::theme::{
     ACCENT_BLUE, BG_CANVAS, BG_SURFACE, BORDER_SUBTLE, STATUS_ERR, STATUS_MUTED, STATUS_OK,
     STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, colored_button, colored_small_button, primary_button,
@@ -117,6 +117,10 @@ pub struct HikViewApp {
     pending_delete_view: Option<(Uuid, String)>,
     show_about: bool,
     show_device_mgmt: bool,
+    show_analytics: bool,
+    analytics_hours: i64,
+    analytics_data: Option<(SystemTrafficSummary, Vec<CameraEvaluationSummary>)>,
+    last_db_telemetry_at: Instant,
     dev_mgmt_filter: String,
     selected_live_slot: Option<u8>,
     sidebar_visible: bool,
@@ -158,6 +162,10 @@ impl HikViewApp {
             pending_delete_view: None,
             show_about: false,
             show_device_mgmt: false,
+            show_analytics: false,
+            analytics_hours: 24,
+            analytics_data: None,
+            last_db_telemetry_at: Instant::now(),
             dev_mgmt_filter: String::new(),
             selected_live_slot: Some(0),
             sidebar_visible: true,
@@ -303,7 +311,8 @@ impl HikViewApp {
                     status_pill(ui, &format!("v{APP_VERSION}"), STATUS_MUTED);
                     ui.separator();
 
-                    let is_main_tab = !self.show_about && !self.show_device_mgmt;
+                    let is_main_tab =
+                        !self.show_about && !self.show_device_mgmt && !self.show_analytics;
                     if ui
                         .selectable_label(
                             is_main_tab,
@@ -313,17 +322,37 @@ impl HikViewApp {
                     {
                         self.show_about = false;
                         self.show_device_mgmt = false;
+                        self.show_analytics = false;
                     }
                     if ui
                         .selectable_label(
-                            self.show_device_mgmt && !self.show_about,
+                            self.show_device_mgmt && !self.show_about && !self.show_analytics,
                             egui::RichText::new(&t.tab_device_mgmt).strong(),
                         )
                         .clicked()
                     {
                         self.show_about = false;
+                        self.show_analytics = false;
                         self.show_device_mgmt = true;
                         self.nvr_form = None;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.show_analytics && !self.show_about,
+                            egui::RichText::new(&t.tab_analytics).strong(),
+                        )
+                        .clicked()
+                    {
+                        self.show_about = false;
+                        self.show_device_mgmt = false;
+                        self.show_analytics = true;
+                        self.nvr_form = None;
+                        if let Ok(data) = self
+                            .controller
+                            .load_telemetry_evaluation(self.analytics_hours)
+                        {
+                            self.analytics_data = Some(data);
+                        }
                     }
                     if ui
                         .selectable_label(
@@ -335,6 +364,7 @@ impl HikViewApp {
                         self.show_about = !self.show_about;
                         if self.show_about {
                             self.show_device_mgmt = false;
+                            self.show_analytics = false;
                         }
                     }
 
@@ -2488,7 +2518,21 @@ impl eframe::App for HikViewApp {
             self.sidebar_visible = !self.sidebar_visible;
         }
 
-        if self.sidebar_visible && !self.show_device_mgmt && !self.show_about {
+        if self.controller.telemetry_cfg.enabled
+            && self.last_db_telemetry_at.elapsed()
+                >= Duration::from_secs(self.controller.telemetry_cfg.interval_secs)
+        {
+            self.last_db_telemetry_at = Instant::now();
+            let metrics = self.live.session_metrics();
+            self.controller
+                .record_telemetry_sample(&metrics, self.controller.telemetry_cfg.interval_secs);
+        }
+
+        if self.sidebar_visible
+            && !self.show_device_mgmt
+            && !self.show_analytics
+            && !self.show_about
+        {
             self.render_sidebar(ui, &ctx);
         }
         self.render_dialogs(&ctx);
@@ -2523,7 +2567,11 @@ impl eframe::App for HikViewApp {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BG_CANVAS).inner_margin(Margin::same(
-                if self.show_about || self.show_device_mgmt || self.nvr_form.is_some() {
+                if self.show_about
+                    || self.show_device_mgmt
+                    || self.show_analytics
+                    || self.nvr_form.is_some()
+                {
                     10
                 } else {
                     4
@@ -2538,6 +2586,8 @@ impl eframe::App for HikViewApp {
                     self.render_nvr_page(ui, &ctx, &cameras);
                 } else if self.show_device_mgmt {
                     self.render_device_mgmt_page(ui, &ctx);
+                } else if self.show_analytics {
+                    self.render_analytics_page(ui, &devices, &cameras);
                 } else if let Some(cam_id) = self.playback_camera_id {
                     self.render_playback_panel(ui, &ctx, frame, cam_id, &devices, &cameras);
                 } else if self.view_draft.is_some() {
@@ -2700,6 +2750,173 @@ impl HikViewApp {
                 }
             });
         self.show_debug_window = open;
+    }
+
+    fn render_analytics_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        devices: &HashMap<Uuid, Device>,
+        cameras: &HashMap<Uuid, Camera>,
+    ) {
+        let mut need_reload = self.analytics_data.is_none();
+
+        ui.horizontal_wrapped(|ui| {
+            for (hours, label) in [(1, "1h"), (24, "24h"), (168, "7d")] {
+                if ui
+                    .selectable_label(self.analytics_hours == hours, label)
+                    .clicked()
+                {
+                    self.analytics_hours = hours;
+                    need_reload = true;
+                }
+            }
+            if colored_button(ui, "Refresh", ACCENT_BLUE).clicked() {
+                need_reload = true;
+            }
+            if colored_button(ui, "Rollup & Purge Old Details", STATUS_WARN).clicked() {
+                match self
+                    .controller
+                    .rollup_and_purge_telemetry_now(self.controller.telemetry_cfg.retention_days)
+                {
+                    Ok((cam_del, sys_del)) => {
+                        self.controller.status_line = format!(
+                            "Rolled up & purged {cam_del} camera / {sys_del} system detail samples"
+                        );
+                        need_reload = true;
+                    }
+                    Err(err) => {
+                        self.controller.last_error = Some(err);
+                    }
+                }
+            }
+        });
+
+        if need_reload {
+            match self
+                .controller
+                .load_telemetry_evaluation(self.analytics_hours)
+            {
+                Ok(data) => self.analytics_data = Some(data),
+                Err(err) => self.controller.last_error = Some(err),
+            }
+        }
+
+        ui.add_space(8.0);
+        let Some((sys, rows)) = &self.analytics_data else {
+            ui.label(egui::RichText::new("No telemetry data yet.").color(TEXT_MUTED));
+            return;
+        };
+
+        // Summary KPI strip
+        egui::Frame::NONE
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    status_pill(ui, &format!("Samples: {}", sys.sample_count), STATUS_MUTED);
+                    status_pill(
+                        ui,
+                        &format!(
+                            "Avg Traffic: {:.0} kbps ({:.2} Mbps)",
+                            sys.avg_bitrate_kbps, sys.avg_mbps
+                        ),
+                        ACCENT_BLUE,
+                    );
+                    status_pill(
+                        ui,
+                        &format!(
+                            "Peak Traffic: {} kbps ({:.2} Mbps / {:.2} MB/s)",
+                            sys.peak_bitrate_kbps, sys.peak_mbps, sys.peak_est_mb_per_s
+                        ),
+                        STATUS_WARN,
+                    );
+                    status_pill(
+                        ui,
+                        &format!(
+                            "Est. Volume: {:.1} MB ({:.2} GB)",
+                            sys.total_est_mb,
+                            sys.total_est_mb / 1024.0
+                        ),
+                        STATUS_OK,
+                    );
+                });
+            });
+
+        ui.add_space(8.0);
+        egui::Frame::NONE
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No per-camera telemetry samples in this window yet. Keep Live View open for 30s.",
+                        )
+                        .color(TEXT_MUTED),
+                    );
+                    return;
+                }
+
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::Grid::new("camera_analytics_grid")
+                        .num_columns(9)
+                        .striped(true)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            for h in [
+                                "NVR",
+                                "Camera / CH",
+                                "Profile",
+                                "Codec / Res",
+                                "Avg kbps",
+                                "Peak kbps",
+                                "Est. MB",
+                                "Avg FPS / Uptime",
+                                "Evaluation",
+                            ] {
+                                ui.strong(h);
+                            }
+                            ui.end_row();
+
+                            for r in rows {
+                                let nvr_name = devices
+                                    .get(&r.device_id)
+                                    .map(|d| d.name.as_str())
+                                    .unwrap_or("Unknown");
+                                let cam_name = r
+                                    .camera_id
+                                    .and_then(|cid| cameras.get(&cid))
+                                    .map(|c| format!("CH {} · {}", c.channel_id, c.display_name()))
+                                    .unwrap_or_else(|| format!("CH {}", r.channel_id));
+
+                                ui.label(nvr_name);
+                                ui.label(cam_name);
+                                ui.label(r.quality.to_ascii_uppercase());
+                                ui.label(format!("{} · {}", r.codec, r.resolution));
+                                ui.label(format!("{:.0}", r.avg_bitrate_kbps));
+                                ui.label(format!("{}", r.peak_bitrate_kbps));
+                                ui.label(format!("{:.1}", r.total_est_mb));
+                                ui.label(format!("{:.1} fps · {:.1}%", r.avg_fps, r.uptime_pct));
+
+                                let (eval_lbl, eval_col) = if r.uptime_pct < 95.0 {
+                                    ("Unstable (<95%)", STATUS_ERR)
+                                } else if r.quality == "sub" && r.avg_bitrate_kbps > 1000.0 {
+                                    ("High Sub Bitrate", STATUS_WARN)
+                                } else if r.avg_fps > 0.0 && r.avg_fps < 10.0 {
+                                    ("Low FPS", STATUS_WARN)
+                                } else {
+                                    ("Healthy", STATUS_OK)
+                                };
+                                status_pill(ui, eval_lbl, eval_col);
+                                ui.end_row();
+                            }
+                        });
+                });
+            });
     }
 
     fn render_device_mgmt_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

@@ -31,6 +31,7 @@ pub struct Texts {
     pub btn_about: String,
     pub tab_main_view: String,
     pub tab_device_mgmt: String,
+    pub tab_analytics: String,
     pub col_nvr_name: String,
     pub col_address: String,
     pub col_ports: String,

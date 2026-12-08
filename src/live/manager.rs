@@ -29,6 +29,9 @@ pub enum SlotStatus {
 
 #[derive(Debug, Clone)]
 pub struct StreamDebugMetric {
+    pub device_id: Uuid,
+    pub channel_id: String,
+    pub quality: ResolvedQuality,
     pub url: String,
     pub slots: Vec<u8>,
     pub state: String,
@@ -136,8 +139,11 @@ impl LiveManager {
     pub fn session_metrics(&self) -> Vec<StreamDebugMetric> {
         let mut list: Vec<StreamDebugMetric> = self
             .sessions
-            .values()
-            .map(|s| StreamDebugMetric {
+            .iter()
+            .map(|(k, s)| StreamDebugMetric {
+                device_id: k.device_id,
+                channel_id: k.channel_id.clone(),
+                quality: k.quality,
                 url: s.redacted_url.clone(),
                 slots: s.owners.iter().copied().collect(),
                 state: s.health.state.label().to_string(),

@@ -17,6 +17,7 @@ use crate::security::key_manager::KeyManagerError;
 
 pub const MIGRATION_0001: &str = include_str!("../../migrations/0001_initial.sql");
 pub const MIGRATION_0002: &str = include_str!("../../migrations/0002_ui_language.sql");
+pub const MIGRATION_0003: &str = include_str!("../../migrations/0003_telemetry_metrics.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -48,7 +49,7 @@ pub enum StorageError {
     WorkerClosed,
 }
 
-const LATEST_SCHEMA_VERSION: i64 = 2;
+const LATEST_SCHEMA_VERSION: i64 = 3;
 
 /// Opens a local SQLite database, enforces required PRAGMAs, and applies pending migrations.
 pub fn open_and_migrate(path: &Path) -> Result<Connection, StorageError> {
@@ -141,6 +142,16 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
             [2_i64],
+        )?;
+        tx.commit()?;
+    }
+
+    if current_version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_0003)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
+            [3_i64],
         )?;
         tx.commit()?;
     }
@@ -460,5 +471,113 @@ mod tests {
         let views = list_views(&conn).expect("list views");
         assert_eq!(views[0].slots[0].camera_id, None);
         assert_eq!(views[0].slots[1].camera_id, Some(cams2[0].id));
+    }
+
+    #[test]
+    fn telemetry_rollup_preserves_totals_before_purging_details() {
+        let mut conn = open_in_memory_and_migrate().expect("init in-memory db");
+        let dek = DataEncryptionKey::generate();
+        let dev_id = Uuid::new_v4();
+        upsert_device(
+            &mut conn,
+            &DeviceUpsert {
+                id: dev_id,
+                name: "NVR-Eval".to_string(),
+                host: "10.141.7.200".to_string(),
+                http_scheme: HttpScheme::Http,
+                http_port: 80,
+                rtsp_port: 554,
+                username: "admin".to_string(),
+                password: Some(SecretString::from("pass".to_string())),
+                enabled: true,
+            },
+            &dek,
+        )
+        .expect("insert dev");
+
+        let cam_samples_1 = vec![repositories::CameraTelemetrySampleInput {
+            device_id: dev_id,
+            camera_id: None,
+            channel_id: "1".to_string(),
+            quality: "sub".to_string(),
+            codec: "H.264".to_string(),
+            resolution: "640x480".to_string(),
+            hwdec: "d3d11va-copy".to_string(),
+            bitrate_kbps: 400,
+            fps: 20.0,
+            state: "Playing".to_string(),
+        }];
+        let cam_samples_2 = vec![repositories::CameraTelemetrySampleInput {
+            device_id: dev_id,
+            camera_id: None,
+            channel_id: "1".to_string(),
+            quality: "sub".to_string(),
+            codec: "H.264".to_string(),
+            resolution: "640x480".to_string(),
+            hwdec: "d3d11va-copy".to_string(),
+            bitrate_kbps: 800,
+            fps: 20.0,
+            state: "Playing".to_string(),
+        }];
+
+        // Two old samples on 2026-12-01, one recent sample on 2026-12-08
+        repositories::insert_telemetry_batch(
+            &mut conn,
+            "2026-12-01T10:00:00Z",
+            30,
+            1,
+            400,
+            0.4,
+            0.05,
+            &cam_samples_1,
+        )
+        .expect("insert old sample 1");
+        repositories::insert_telemetry_batch(
+            &mut conn,
+            "2026-12-01T10:00:30Z",
+            30,
+            1,
+            800,
+            0.8,
+            0.10,
+            &cam_samples_2,
+        )
+        .expect("insert old sample 2");
+        repositories::insert_telemetry_batch(
+            &mut conn,
+            "2026-12-08T08:00:00Z",
+            30,
+            1,
+            600,
+            0.6,
+            0.075,
+            &cam_samples_1,
+        )
+        .expect("insert recent sample");
+
+        let (cam_deleted, sys_deleted) =
+            repositories::rollup_and_purge_telemetry_before(&mut conn, "2026-12-05T00:00:00Z")
+                .expect("rollup and purge");
+        assert_eq!(cam_deleted, 2);
+        assert_eq!(sys_deleted, 2);
+
+        let raw_left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM camera_telemetry_samples", [], |r| {
+                r.get(0)
+            })
+            .expect("count raw");
+        assert_eq!(raw_left, 1);
+
+        let (sys_summary, cam_evals) =
+            repositories::query_telemetry_evaluation(&conn, "2026-11-30T00:00:00Z")
+                .expect("evaluate combined raw+daily");
+        assert_eq!(sys_summary.sample_count, 3);
+        assert_eq!(sys_summary.peak_bitrate_kbps, 800);
+        assert!((sys_summary.avg_bitrate_kbps - 600.0).abs() < 0.01);
+        assert_eq!(cam_evals.len(), 1);
+        assert_eq!(cam_evals[0].sample_count, 3);
+        assert_eq!(cam_evals[0].peak_bitrate_kbps, 800);
+        assert_eq!(cam_evals[0].min_bitrate_kbps, 400);
+        assert!((cam_evals[0].uptime_pct - 100.0).abs() < 0.01);
     }
 }

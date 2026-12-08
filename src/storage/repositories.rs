@@ -867,3 +867,465 @@ fn row_to_camera(r: &rusqlite::Row<'_>) -> rusqlite::Result<Camera> {
         updated_at: r.get(12)?,
     })
 }
+
+#[derive(Debug, Clone)]
+pub struct CameraTelemetrySampleInput {
+    pub device_id: Uuid,
+    pub camera_id: Option<Uuid>,
+    pub channel_id: String,
+    pub quality: String,
+    pub codec: String,
+    pub resolution: String,
+    pub hwdec: String,
+    pub bitrate_kbps: i64,
+    pub fps: f64,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SystemTrafficSummary {
+    pub sample_count: i64,
+    pub avg_bitrate_kbps: f64,
+    pub peak_bitrate_kbps: i64,
+    pub avg_mbps: f64,
+    pub peak_mbps: f64,
+    pub peak_est_mb_per_s: f64,
+    pub total_est_mb: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraEvaluationSummary {
+    pub device_id: Uuid,
+    pub camera_id: Option<Uuid>,
+    pub channel_id: String,
+    pub quality: String,
+    pub codec: String,
+    pub resolution: String,
+    pub sample_count: i64,
+    pub avg_bitrate_kbps: f64,
+    pub peak_bitrate_kbps: i64,
+    pub min_bitrate_kbps: i64,
+    pub avg_fps: f64,
+    pub uptime_pct: f64,
+    pub total_est_mb: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn insert_telemetry_batch(
+    conn: &mut Connection,
+    sampled_at: &str,
+    interval_secs: i64,
+    active_streams: usize,
+    total_bitrate_kbps: i64,
+    total_mbps: f64,
+    est_mb_per_s: f64,
+    cam_samples: &[CameraTelemetrySampleInput],
+) -> Result<(), StorageError> {
+    let interval = interval_secs.max(1);
+    let tx = conn.transaction()?;
+
+    tx.execute(
+        "INSERT INTO system_traffic_samples (sampled_at, interval_secs, active_streams, total_bitrate_kbps, total_mbps, est_mb_per_s)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            sampled_at,
+            interval,
+            active_streams as i64,
+            total_bitrate_kbps.max(0),
+            total_mbps,
+            est_mb_per_s,
+        ],
+    )?;
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO camera_telemetry_samples (
+                sampled_at, interval_secs, device_id, camera_id, channel_id, quality,
+                codec, resolution, hwdec, bitrate_kbps, fps, state
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        for s in cam_samples {
+            stmt.execute(params![
+                sampled_at,
+                interval,
+                s.device_id.to_string(),
+                s.camera_id.map(|id| id.to_string()),
+                s.channel_id,
+                s.quality,
+                s.codec,
+                s.resolution,
+                s.hwdec,
+                s.bitrate_kbps.max(0),
+                s.fps,
+                s.state,
+            ])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+/// Rolls up detailed telemetry samples older than `cutoff_utc` into daily summary tables
+/// inside a single transaction BEFORE deleting the detailed rows.
+pub fn rollup_and_purge_telemetry_before(
+    conn: &mut Connection,
+    cutoff_utc: &str,
+) -> Result<(usize, usize), StorageError> {
+    let tx = conn.transaction()?;
+
+    tx.execute(
+        "INSERT INTO camera_telemetry_daily (
+            day, device_id, channel_id, quality, camera_id,
+            sample_count, sum_bitrate_kbps, max_bitrate_kbps, min_bitrate_kbps,
+            sum_fps, playing_count, non_playing_count, total_est_mb
+         )
+         SELECT
+            substr(sampled_at, 1, 10) AS day,
+            device_id,
+            channel_id,
+            quality,
+            MAX(camera_id),
+            COUNT(*),
+            COALESCE(SUM(bitrate_kbps), 0),
+            COALESCE(MAX(bitrate_kbps), 0),
+            COALESCE(MIN(bitrate_kbps), 0),
+            COALESCE(SUM(fps), 0.0),
+            COALESCE(SUM(CASE WHEN LOWER(state) LIKE 'playing%' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN LOWER(state) LIKE 'playing%' THEN 0 ELSE 1 END), 0),
+            COALESCE(SUM(CAST(bitrate_kbps AS REAL) * CAST(interval_secs AS REAL) / 8000.0), 0.0)
+         FROM camera_telemetry_samples
+         WHERE sampled_at < ?1
+         GROUP BY day, device_id, channel_id, quality
+         ON CONFLICT(day, device_id, channel_id, quality) DO UPDATE SET
+            camera_id = COALESCE(excluded.camera_id, camera_telemetry_daily.camera_id),
+            sample_count = camera_telemetry_daily.sample_count + excluded.sample_count,
+            sum_bitrate_kbps = camera_telemetry_daily.sum_bitrate_kbps + excluded.sum_bitrate_kbps,
+            max_bitrate_kbps = MAX(camera_telemetry_daily.max_bitrate_kbps, excluded.max_bitrate_kbps),
+            min_bitrate_kbps = MIN(camera_telemetry_daily.min_bitrate_kbps, excluded.min_bitrate_kbps),
+            sum_fps = camera_telemetry_daily.sum_fps + excluded.sum_fps,
+            playing_count = camera_telemetry_daily.playing_count + excluded.playing_count,
+            non_playing_count = camera_telemetry_daily.non_playing_count + excluded.non_playing_count,
+            total_est_mb = camera_telemetry_daily.total_est_mb + excluded.total_est_mb",
+        params![cutoff_utc],
+    )?;
+
+    tx.execute(
+        "INSERT INTO system_traffic_daily (
+            day, sample_count, sum_bitrate_kbps, max_bitrate_kbps, sum_mbps, max_mbps, total_est_mb
+         )
+         SELECT
+            substr(sampled_at, 1, 10) AS day,
+            COUNT(*),
+            COALESCE(SUM(total_bitrate_kbps), 0),
+            COALESCE(MAX(total_bitrate_kbps), 0),
+            COALESCE(SUM(total_mbps), 0.0),
+            COALESCE(MAX(total_mbps), 0.0),
+            COALESCE(SUM(est_mb_per_s * CAST(interval_secs AS REAL)), 0.0)
+         FROM system_traffic_samples
+         WHERE sampled_at < ?1
+         GROUP BY day
+         ON CONFLICT(day) DO UPDATE SET
+            sample_count = system_traffic_daily.sample_count + excluded.sample_count,
+            sum_bitrate_kbps = system_traffic_daily.sum_bitrate_kbps + excluded.sum_bitrate_kbps,
+            max_bitrate_kbps = MAX(system_traffic_daily.max_bitrate_kbps, excluded.max_bitrate_kbps),
+            sum_mbps = system_traffic_daily.sum_mbps + excluded.sum_mbps,
+            max_mbps = MAX(system_traffic_daily.max_mbps, excluded.max_mbps),
+            total_est_mb = system_traffic_daily.total_est_mb + excluded.total_est_mb",
+        params![cutoff_utc],
+    )?;
+
+    let cam_deleted = tx.execute(
+        "DELETE FROM camera_telemetry_samples WHERE sampled_at < ?1",
+        params![cutoff_utc],
+    )?;
+    let sys_deleted = tx.execute(
+        "DELETE FROM system_traffic_samples WHERE sampled_at < ?1",
+        params![cutoff_utc],
+    )?;
+
+    tx.commit()?;
+    Ok((cam_deleted, sys_deleted))
+}
+
+/// Evaluates system traffic and per-camera metrics combining recent detailed samples (`>= since_utc`)
+/// and rolled-up daily summaries (`day >= substr(since_utc, 1, 10)`).
+pub fn query_telemetry_evaluation(
+    conn: &Connection,
+    since_utc: &str,
+) -> Result<(SystemTrafficSummary, Vec<CameraEvaluationSummary>), StorageError> {
+    let since_day = since_utc.get(..10).unwrap_or(since_utc);
+
+    let (raw_cnt, raw_sum_kbps, raw_max_kbps, raw_sum_mbps, raw_max_mbps, raw_max_mb_s, raw_est_mb): (
+        i64,
+        i64,
+        i64,
+        f64,
+        f64,
+        f64,
+        f64,
+    ) = conn.query_row(
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(total_bitrate_kbps), 0),
+            COALESCE(MAX(total_bitrate_kbps), 0),
+            COALESCE(SUM(total_mbps), 0.0),
+            COALESCE(MAX(total_mbps), 0.0),
+            COALESCE(MAX(est_mb_per_s), 0.0),
+            COALESCE(SUM(est_mb_per_s * CAST(interval_secs AS REAL)), 0.0)
+         FROM system_traffic_samples
+         WHERE sampled_at >= ?1",
+        params![since_utc],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+    )?;
+
+    let (day_cnt, day_sum_kbps, day_max_kbps, day_sum_mbps, day_max_mbps, day_est_mb): (
+        i64,
+        i64,
+        i64,
+        f64,
+        f64,
+        f64,
+    ) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(sample_count), 0),
+            COALESCE(SUM(sum_bitrate_kbps), 0),
+            COALESCE(MAX(max_bitrate_kbps), 0),
+            COALESCE(SUM(sum_mbps), 0.0),
+            COALESCE(MAX(max_mbps), 0.0),
+            COALESCE(SUM(total_est_mb), 0.0)
+         FROM system_traffic_daily
+         WHERE day >= ?1",
+        params![since_day],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    )?;
+
+    let total_sys_cnt = raw_cnt + day_cnt;
+    let peak_kbps = raw_max_kbps.max(day_max_kbps);
+    let peak_mbps = raw_max_mbps.max(day_max_mbps);
+    let sys_summary = SystemTrafficSummary {
+        sample_count: total_sys_cnt,
+        avg_bitrate_kbps: if total_sys_cnt > 0 {
+            (raw_sum_kbps + day_sum_kbps) as f64 / total_sys_cnt as f64
+        } else {
+            0.0
+        },
+        peak_bitrate_kbps: peak_kbps,
+        avg_mbps: if total_sys_cnt > 0 {
+            (raw_sum_mbps + day_sum_mbps) / total_sys_cnt as f64
+        } else {
+            0.0
+        },
+        peak_mbps,
+        peak_est_mb_per_s: raw_max_mb_s.max(peak_kbps as f64 / 8000.0),
+        total_est_mb: raw_est_mb + day_est_mb,
+    };
+
+    #[derive(Default)]
+    struct CamAcc {
+        camera_id: Option<Uuid>,
+        codec: String,
+        resolution: String,
+        sample_count: i64,
+        sum_kbps: i64,
+        max_kbps: i64,
+        min_kbps: Option<i64>,
+        sum_fps: f64,
+        playing_count: i64,
+        total_est_mb: f64,
+    }
+
+    let mut acc_map: std::collections::HashMap<(Uuid, String, String), CamAcc> =
+        std::collections::HashMap::new();
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT
+                device_id,
+                channel_id,
+                quality,
+                MAX(camera_id),
+                MAX(codec),
+                MAX(resolution),
+                COUNT(*),
+                COALESCE(SUM(bitrate_kbps), 0),
+                COALESCE(MAX(bitrate_kbps), 0),
+                COALESCE(MIN(bitrate_kbps), 0),
+                COALESCE(SUM(fps), 0.0),
+                COALESCE(SUM(CASE WHEN LOWER(state) LIKE 'playing%' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CAST(bitrate_kbps AS REAL) * CAST(interval_secs AS REAL) / 8000.0), 0.0)
+             FROM camera_telemetry_samples
+             WHERE sampled_at >= ?1
+             GROUP BY device_id, channel_id, quality",
+        )?;
+        let rows = stmt.query_map(params![since_utc], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, f64>(10)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, f64>(12)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                dev_str,
+                channel_id,
+                quality,
+                cam_str,
+                codec,
+                resolution,
+                cnt,
+                sum_kbps,
+                max_kbps,
+                min_kbps,
+                sum_fps,
+                playing,
+                est_mb,
+            ) = row?;
+            let Ok(device_id) = Uuid::parse_str(&dev_str) else {
+                continue;
+            };
+            let camera_id = cam_str.and_then(|s| Uuid::parse_str(&s).ok());
+            let entry = acc_map.entry((device_id, channel_id, quality)).or_default();
+            entry.camera_id = camera_id.or(entry.camera_id);
+            if let Some(c) = codec
+                && !c.is_empty()
+                && c != "-"
+            {
+                entry.codec = c;
+            }
+            if let Some(res) = resolution
+                && !res.is_empty()
+                && res != "-"
+            {
+                entry.resolution = res;
+            }
+            entry.sample_count += cnt;
+            entry.sum_kbps += sum_kbps;
+            entry.max_kbps = entry.max_kbps.max(max_kbps);
+            entry.min_kbps = Some(entry.min_kbps.map_or(min_kbps, |m| m.min(min_kbps)));
+            entry.sum_fps += sum_fps;
+            entry.playing_count += playing;
+            entry.total_est_mb += est_mb;
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT
+                device_id,
+                channel_id,
+                quality,
+                MAX(camera_id),
+                COALESCE(SUM(sample_count), 0),
+                COALESCE(SUM(sum_bitrate_kbps), 0),
+                COALESCE(MAX(max_bitrate_kbps), 0),
+                COALESCE(MIN(min_bitrate_kbps), 0),
+                COALESCE(SUM(sum_fps), 0.0),
+                COALESCE(SUM(playing_count), 0),
+                COALESCE(SUM(total_est_mb), 0.0)
+             FROM camera_telemetry_daily
+             WHERE day >= ?1
+             GROUP BY device_id, channel_id, quality",
+        )?;
+        let rows = stmt.query_map(params![since_day], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, f64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, f64>(10)?,
+            ))
+        })?;
+        for row in rows {
+            let (
+                dev_str,
+                channel_id,
+                quality,
+                cam_str,
+                cnt,
+                sum_kbps,
+                max_kbps,
+                min_kbps,
+                sum_fps,
+                playing,
+                est_mb,
+            ) = row?;
+            let Ok(device_id) = Uuid::parse_str(&dev_str) else {
+                continue;
+            };
+            let camera_id = cam_str.and_then(|s| Uuid::parse_str(&s).ok());
+            let entry = acc_map.entry((device_id, channel_id, quality)).or_default();
+            entry.camera_id = entry.camera_id.or(camera_id);
+            entry.sample_count += cnt;
+            entry.sum_kbps += sum_kbps;
+            entry.max_kbps = entry.max_kbps.max(max_kbps);
+            entry.min_kbps = Some(entry.min_kbps.map_or(min_kbps, |m| m.min(min_kbps)));
+            entry.sum_fps += sum_fps;
+            entry.playing_count += playing;
+            entry.total_est_mb += est_mb;
+        }
+    }
+
+    let mut out: Vec<CameraEvaluationSummary> = acc_map
+        .into_iter()
+        .map(|((device_id, channel_id, quality), acc)| {
+            let cnt = acc.sample_count.max(1);
+            CameraEvaluationSummary {
+                device_id,
+                camera_id: acc.camera_id,
+                channel_id,
+                quality,
+                codec: if acc.codec.is_empty() {
+                    "-".to_string()
+                } else {
+                    acc.codec
+                },
+                resolution: if acc.resolution.is_empty() {
+                    "-".to_string()
+                } else {
+                    acc.resolution
+                },
+                sample_count: acc.sample_count,
+                avg_bitrate_kbps: acc.sum_kbps as f64 / cnt as f64,
+                peak_bitrate_kbps: acc.max_kbps,
+                min_bitrate_kbps: acc.min_kbps.unwrap_or(0),
+                avg_fps: acc.sum_fps / cnt as f64,
+                uptime_pct: (acc.playing_count as f64 / cnt as f64) * 100.0,
+                total_est_mb: acc.total_est_mb,
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        b.avg_bitrate_kbps
+            .total_cmp(&a.avg_bitrate_kbps)
+            .then_with(|| a.channel_id.cmp(&b.channel_id))
+    });
+
+    Ok((sys_summary, out))
+}

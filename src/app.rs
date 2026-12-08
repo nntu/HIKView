@@ -104,6 +104,7 @@ pub struct AppController {
     pub last_error: Option<String>,
     pub pending_delete: Option<PendingDelete>,
     pub latest_playback_search: Option<PlaybackSearchOutcome>,
+    pub telemetry_cfg: crate::core::config_ini::TelemetryIniConfig,
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
 }
@@ -181,6 +182,8 @@ impl AppController {
             }
         };
 
+        let telemetry_cfg = crate::core::config_ini::load_telemetry_ini(&data_dir);
+
         let mut controller = Self {
             runtime,
             db,
@@ -203,11 +206,13 @@ impl AppController {
             last_error: None,
             pending_delete: None,
             latest_playback_search: None,
+            telemetry_cfg: telemetry_cfg.clone(),
             event_tx,
             event_rx,
         };
 
         controller.load_initial_offline_state();
+        let _ = controller.rollup_and_purge_telemetry_now(telemetry_cfg.retention_days);
         Ok(controller)
     }
 
@@ -529,6 +534,94 @@ impl AppController {
             let _ = vm.save_settings(settings).await;
             ctx.request_repaint();
         });
+    }
+
+    pub fn record_telemetry_sample(
+        &self,
+        metrics: &[crate::live::manager::StreamDebugMetric],
+        interval_secs: u64,
+    ) {
+        if metrics.is_empty() {
+            return;
+        }
+        let sampled_at = chrono::Utc::now().to_rfc3339();
+        let total_bitrate_kbps: i64 = metrics.iter().map(|m| m.bitrate_kbps).sum();
+        let total_mbps = total_bitrate_kbps as f64 / 1000.0;
+        let est_mb_per_s = total_bitrate_kbps as f64 / 8000.0;
+        let active_streams = metrics.len();
+
+        let mut cam_samples = Vec::with_capacity(metrics.len());
+        for m in metrics {
+            let cam_id = self
+                .cameras_by_id
+                .values()
+                .find(|c| c.device_id == m.device_id && c.channel_id == m.channel_id)
+                .map(|c| c.id);
+            let q = match m.quality {
+                crate::core::ResolvedQuality::Main => "main",
+                crate::core::ResolvedQuality::Sub => "sub",
+            };
+            cam_samples.push(repositories::CameraTelemetrySampleInput {
+                device_id: m.device_id,
+                camera_id: cam_id,
+                channel_id: m.channel_id.clone(),
+                quality: q.to_string(),
+                codec: m.codec.clone(),
+                resolution: m.resolution.clone(),
+                hwdec: m.hwdec.clone(),
+                bitrate_kbps: m.bitrate_kbps,
+                fps: m.fps,
+                state: m.state.clone(),
+            });
+        }
+
+        let db = Arc::clone(&self.db);
+        let interval = interval_secs.max(1) as i64;
+        self.runtime.spawn(async move {
+            let _ = db
+                .execute(move |conn| {
+                    repositories::insert_telemetry_batch(
+                        conn,
+                        &sampled_at,
+                        interval,
+                        active_streams,
+                        total_bitrate_kbps,
+                        total_mbps,
+                        est_mb_per_s,
+                        &cam_samples,
+                    )
+                })
+                .await;
+        });
+    }
+
+    pub fn rollup_and_purge_telemetry_now(
+        &self,
+        retention_days: u64,
+    ) -> Result<(usize, usize), String> {
+        let cutoff =
+            (chrono::Utc::now() - chrono::Duration::days(retention_days as i64)).to_rfc3339();
+        self.db
+            .execute_blocking(move |conn| {
+                repositories::rollup_and_purge_telemetry_before(conn, &cutoff)
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn load_telemetry_evaluation(
+        &self,
+        hours: i64,
+    ) -> Result<
+        (
+            repositories::SystemTrafficSummary,
+            Vec<repositories::CameraEvaluationSummary>,
+        ),
+        String,
+    > {
+        let since = (chrono::Utc::now() - chrono::Duration::hours(hours.max(1))).to_rfc3339();
+        self.db
+            .execute_blocking(move |conn| repositories::query_telemetry_evaluation(conn, &since))
+            .map_err(|e| e.to_string())
     }
 
     pub fn backup_database_now(&mut self) {
