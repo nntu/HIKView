@@ -28,7 +28,7 @@ use crate::playback::manager::{PlaybackManager, PlaybackState};
 use crate::playback::search::{CalendarCache, CalendarCacheKey};
 use crate::playback::timeline::LocalDayWindow;
 use crate::providers::manual::ManualChannelSpec;
-use crate::storage::repositories::{CameraEvaluationSummary, CryptoMode, SystemTrafficSummary};
+use crate::storage::repositories::{CryptoMode, TelemetryEvaluationReport};
 use crate::ui::theme::{
     ACCENT_BLUE, BG_CANVAS, BG_SURFACE, BORDER_SUBTLE, STATUS_ERR, STATUS_MUTED, STATUS_OK,
     STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, colored_button, colored_small_button, primary_button,
@@ -119,8 +119,9 @@ pub struct HikViewApp {
     show_device_mgmt: bool,
     show_analytics: bool,
     analytics_hours: i64,
-    analytics_data: Option<(SystemTrafficSummary, Vec<CameraEvaluationSummary>)>,
+    analytics_data: Option<TelemetryEvaluationReport>,
     last_db_telemetry_at: Instant,
+    last_rollup_day: NaiveDate,
     dev_mgmt_filter: String,
     selected_live_slot: Option<u8>,
     sidebar_visible: bool,
@@ -166,6 +167,7 @@ impl HikViewApp {
             analytics_hours: 24,
             analytics_data: None,
             last_db_telemetry_at: Instant::now(),
+            last_rollup_day: chrono::Utc::now().date_naive(),
             dev_mgmt_filter: String::new(),
             selected_live_slot: Some(0),
             sidebar_visible: true,
@@ -2526,6 +2528,17 @@ impl eframe::App for HikViewApp {
             let metrics = self.live.session_metrics();
             self.controller
                 .record_telemetry_sample(&metrics, self.controller.telemetry_cfg.interval_secs);
+
+            let today_utc = chrono::Utc::now().date_naive();
+            if today_utc != self.last_rollup_day {
+                self.last_rollup_day = today_utc;
+                tracing::info!(
+                    retention_days = self.controller.telemetry_cfg.retention_days,
+                    "Daily date rollover detected; running rolling telemetry rollup & purge"
+                );
+                self.controller
+                    .rollup_and_purge_telemetry_async(self.controller.telemetry_cfg.retention_days);
+            }
         }
 
         if self.sidebar_visible
@@ -2802,10 +2815,13 @@ impl HikViewApp {
         }
 
         ui.add_space(8.0);
-        let Some((sys, rows)) = &self.analytics_data else {
+        let Some(report) = &self.analytics_data else {
             ui.label(egui::RichText::new("No telemetry data yet.").color(TEXT_MUTED));
             return;
         };
+        let sys = &report.system;
+        let nvr_rows = &report.nvrs;
+        let rows = &report.cameras;
 
         // Summary KPI strip
         egui::Frame::NONE
@@ -2815,6 +2831,20 @@ impl HikViewApp {
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    status_pill(
+                        ui,
+                        &format!(
+                            "Auto-record: {} ({}s) · Rolling: {}d (daily sum saved)",
+                            if self.controller.telemetry_cfg.enabled {
+                                "ON"
+                            } else {
+                                "OFF"
+                            },
+                            self.controller.telemetry_cfg.interval_secs,
+                            self.controller.telemetry_cfg.retention_days,
+                        ),
+                        STATUS_MUTED,
+                    );
                     status_pill(ui, &format!("Samples: {}", sys.sample_count), STATUS_MUTED);
                     status_pill(
                         ui,
@@ -2845,23 +2875,99 @@ impl HikViewApp {
             });
 
         ui.add_space(8.0);
-        egui::Frame::NONE
-            .fill(BG_SURFACE)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
-                if rows.is_empty() {
-                    ui.label(
-                        egui::RichText::new(
-                            "No per-camera telemetry samples in this window yet. Keep Live View open for 30s.",
-                        )
-                        .color(TEXT_MUTED),
-                    );
-                    return;
-                }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // 1. NVR Summary (Sum theo Đầu ghi)
+            egui::Frame::NONE
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.strong("NVR Summary (Đánh giá tổng hợp theo Đầu ghi)");
+                    ui.add_space(6.0);
+                    if nvr_rows.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No NVR telemetry samples in this window yet.")
+                                .color(TEXT_MUTED),
+                        );
+                    } else {
+                        egui::Grid::new("nvr_analytics_grid")
+                            .num_columns(9)
+                            .striped(true)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                for h in [
+                                    "NVR",
+                                    "Host",
+                                    "Streams",
+                                    "Avg kbps",
+                                    "Avg Mbps / MB/s",
+                                    "Peak kbps",
+                                    "Est. Volume",
+                                    "Avg FPS / Uptime",
+                                    "Evaluation",
+                                ] {
+                                    ui.strong(h);
+                                }
+                                ui.end_row();
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                                for n in nvr_rows {
+                                    let (nvr_name, nvr_host) = devices
+                                        .get(&n.device_id)
+                                        .map(|d| (d.name.as_str(), d.host.as_str()))
+                                        .unwrap_or(("Unknown", "-"));
+                                    ui.label(nvr_name);
+                                    ui.label(nvr_host);
+                                    ui.label(format!("{}", n.stream_count));
+                                    ui.label(format!("{:.0}", n.sum_avg_bitrate_kbps));
+                                    ui.label(format!(
+                                        "{:.2} Mbps · {:.3} MB/s",
+                                        n.sum_avg_mbps, n.sum_est_mb_per_s
+                                    ));
+                                    ui.label(format!("{}", n.peak_sum_bitrate_kbps));
+                                    ui.label(format!(
+                                        "{:.1} MB ({:.2} GB)",
+                                        n.total_est_mb,
+                                        n.total_est_mb / 1024.0
+                                    ));
+                                    ui.label(format!("{:.1} fps · {:.1}%", n.avg_fps, n.uptime_pct));
+
+                                    let (eval_lbl, eval_col) = if n.uptime_pct < 95.0 {
+                                        ("Unstable (<95%)", STATUS_ERR)
+                                    } else if n.sum_avg_mbps > 20.0 {
+                                        ("High Bandwidth", STATUS_WARN)
+                                    } else if n.avg_fps > 0.0 && n.avg_fps < 10.0 {
+                                        ("Low FPS", STATUS_WARN)
+                                    } else {
+                                        ("Healthy", STATUS_OK)
+                                    };
+                                    status_pill(ui, eval_lbl, eval_col);
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
+
+            ui.add_space(8.0);
+            // 2. Per-Camera Evaluation
+            egui::Frame::NONE
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.strong("Per-Camera Evaluation (Chi tiết từng Camera)");
+                    ui.add_space(6.0);
+                    if rows.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "No per-camera telemetry samples in this window yet. Keep Live View open for 30s.",
+                            )
+                            .color(TEXT_MUTED),
+                        );
+                        return;
+                    }
+
                     egui::Grid::new("camera_analytics_grid")
                         .num_columns(9)
                         .striped(true)
@@ -2916,7 +3022,7 @@ impl HikViewApp {
                             }
                         });
                 });
-            });
+        });
     }
 
     fn render_device_mgmt_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

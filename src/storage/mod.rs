@@ -579,5 +579,13 @@ mod tests {
         assert_eq!(cam_evals[0].peak_bitrate_kbps, 800);
         assert_eq!(cam_evals[0].min_bitrate_kbps, 400);
         assert!((cam_evals[0].uptime_pct - 100.0).abs() < 0.01);
+
+        let nvr_evals = repositories::summarize_nvr_evaluations(&cam_evals);
+        assert_eq!(nvr_evals.len(), 1);
+        assert_eq!(nvr_evals[0].device_id, dev_id);
+        assert_eq!(nvr_evals[0].stream_count, 1);
+        assert_eq!(nvr_evals[0].total_samples, 3);
+        assert_eq!(nvr_evals[0].peak_sum_bitrate_kbps, 800);
+        assert!((nvr_evals[0].uptime_pct - 100.0).abs() < 0.01);
     }
 }

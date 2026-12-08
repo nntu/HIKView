@@ -1329,3 +1329,89 @@ pub fn query_telemetry_evaluation(
 
     Ok((sys_summary, out))
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NvrEvaluationSummary {
+    pub device_id: Uuid,
+    pub stream_count: usize,
+    pub total_samples: i64,
+    pub sum_avg_bitrate_kbps: f64,
+    pub sum_avg_mbps: f64,
+    pub sum_est_mb_per_s: f64,
+    pub peak_sum_bitrate_kbps: i64,
+    pub avg_fps: f64,
+    pub uptime_pct: f64,
+    pub total_est_mb: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TelemetryEvaluationReport {
+    pub system: SystemTrafficSummary,
+    pub nvrs: Vec<NvrEvaluationSummary>,
+    pub cameras: Vec<CameraEvaluationSummary>,
+}
+
+/// Aggregates per-camera evaluations into per-NVR (device) totals and health metrics.
+pub fn summarize_nvr_evaluations(cameras: &[CameraEvaluationSummary]) -> Vec<NvrEvaluationSummary> {
+    #[derive(Default)]
+    struct NvrAcc {
+        stream_count: usize,
+        total_samples: i64,
+        sum_avg_kbps: f64,
+        peak_sum_kbps: i64,
+        fps_sum: f64,
+        fps_count: usize,
+        weighted_uptime_sum: f64,
+        total_est_mb: f64,
+    }
+
+    let mut by_dev: std::collections::HashMap<Uuid, NvrAcc> = std::collections::HashMap::new();
+    for cam in cameras {
+        let acc = by_dev.entry(cam.device_id).or_default();
+        acc.stream_count += 1;
+        acc.total_samples += cam.sample_count;
+        acc.sum_avg_kbps += cam.avg_bitrate_kbps;
+        acc.peak_sum_kbps += cam.peak_bitrate_kbps;
+        if cam.avg_fps > 0.0 {
+            acc.fps_sum += cam.avg_fps;
+            acc.fps_count += 1;
+        }
+        acc.weighted_uptime_sum += cam.uptime_pct * cam.sample_count as f64;
+        acc.total_est_mb += cam.total_est_mb;
+    }
+
+    let mut nvrs: Vec<NvrEvaluationSummary> = by_dev
+        .into_iter()
+        .map(|(device_id, acc)| {
+            let uptime_pct = if acc.total_samples > 0 {
+                acc.weighted_uptime_sum / acc.total_samples as f64
+            } else {
+                0.0
+            };
+            let avg_fps = if acc.fps_count > 0 {
+                acc.fps_sum / acc.fps_count as f64
+            } else {
+                0.0
+            };
+            NvrEvaluationSummary {
+                device_id,
+                stream_count: acc.stream_count,
+                total_samples: acc.total_samples,
+                sum_avg_bitrate_kbps: acc.sum_avg_kbps,
+                sum_avg_mbps: acc.sum_avg_kbps / 1000.0,
+                sum_est_mb_per_s: acc.sum_avg_kbps / 8000.0,
+                peak_sum_bitrate_kbps: acc.peak_sum_kbps,
+                avg_fps,
+                uptime_pct,
+                total_est_mb: acc.total_est_mb,
+            }
+        })
+        .collect();
+
+    nvrs.sort_by(|a, b| {
+        b.sum_avg_bitrate_kbps
+            .total_cmp(&a.sum_avg_bitrate_kbps)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    nvrs
+}

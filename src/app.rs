@@ -608,19 +608,32 @@ impl AppController {
             .map_err(|e| e.to_string())
     }
 
+    pub fn rollup_and_purge_telemetry_async(&self, retention_days: u64) {
+        let cutoff =
+            (chrono::Utc::now() - chrono::Duration::days(retention_days as i64)).to_rfc3339();
+        let db = Arc::clone(&self.db);
+        self.runtime.spawn(async move {
+            let _ = db
+                .execute(move |conn| repositories::rollup_and_purge_telemetry_before(conn, &cutoff))
+                .await;
+        });
+    }
+
     pub fn load_telemetry_evaluation(
         &self,
         hours: i64,
-    ) -> Result<
-        (
-            repositories::SystemTrafficSummary,
-            Vec<repositories::CameraEvaluationSummary>,
-        ),
-        String,
-    > {
+    ) -> Result<repositories::TelemetryEvaluationReport, String> {
         let since = (chrono::Utc::now() - chrono::Duration::hours(hours.max(1))).to_rfc3339();
         self.db
-            .execute_blocking(move |conn| repositories::query_telemetry_evaluation(conn, &since))
+            .execute_blocking(move |conn| {
+                let (system, cameras) = repositories::query_telemetry_evaluation(conn, &since)?;
+                let nvrs = repositories::summarize_nvr_evaluations(&cameras);
+                Ok(repositories::TelemetryEvaluationReport {
+                    system,
+                    nvrs,
+                    cameras,
+                })
+            })
             .map_err(|e| e.to_string())
     }
 
