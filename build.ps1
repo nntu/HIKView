@@ -338,6 +338,16 @@ try {
         Copy-Item -LiteralPath $configIniPath -Destination (Join-Path $outDir "config.ini") -Force
     }
 
+    $configPocIniPath = Join-Path $repoRoot "config_poc.ini"
+    if (Test-Path -LiteralPath $configPocIniPath -PathType Leaf) {
+        if (Test-Path -LiteralPath $outDir -PathType Container) {
+            Copy-Item -LiteralPath $configPocIniPath -Destination (Join-Path $outDir "config_poc.ini") -Force
+        }
+        if (Test-Path -LiteralPath $examplesOutDir -PathType Container) {
+            Copy-Item -LiteralPath $configPocIniPath -Destination (Join-Path $examplesOutDir "config_poc.ini") -Force
+        }
+    }
+
     $langSrcDir = Join-Path $repoRoot "language"
     if ((Test-Path -LiteralPath $langSrcDir -PathType Container) -and (Test-Path -LiteralPath $outDir -PathType Container)) {
         $outLangDir = Join-Path $outDir "language"
@@ -387,6 +397,10 @@ try {
 
         if (Test-Path -LiteralPath $configIniPath -PathType Leaf) {
             Copy-Item -LiteralPath $configIniPath -Destination (Join-Path $stageDir "config.ini") -Force
+        }
+
+        if (Test-Path -LiteralPath $configPocIniPath -PathType Leaf) {
+            Copy-Item -LiteralPath $configPocIniPath -Destination (Join-Path $stageDir "config_poc.ini") -Force
         }
 
         if (Test-Path -LiteralPath $langSrcDir -PathType Container) {
