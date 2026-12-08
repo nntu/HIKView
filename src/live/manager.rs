@@ -419,48 +419,71 @@ impl LiveManager {
                             .insert(key.clone(), session.health.attempt);
                     }
                 } else {
-                    let hwdec = session
+                    let vw = session
                         .core
-                        .get_property_string("hwdec-current")
-                        .unwrap_or_else(|| "none".to_string());
-                    session.frames_rendered += 1;
-                    session.frames_in_window += 1;
-                    session.hwdec_current = hwdec.clone();
-                    if session.first_frame_ms.is_none() {
-                        let ms = session.opened_at.elapsed().as_millis() as u64;
-                        let codec = session
+                        .get_property_i64("video-params/w")
+                        .or_else(|| session.core.get_property_i64("width"))
+                        .unwrap_or(0);
+                    let vh = session
+                        .core
+                        .get_property_i64("video-params/h")
+                        .or_else(|| session.core.get_property_i64("height"))
+                        .unwrap_or(0);
+                    if vw > 0 && vh > 0 {
+                        let hwdec = session
                             .core
-                            .get_property_string("video-codec")
-                            .unwrap_or_else(|| "unknown".to_string());
-                        let vw = session.core.get_property_i64("width").unwrap_or(0);
-                        let vh = session.core.get_property_i64("height").unwrap_or(0);
-                        session.first_frame_ms = Some(ms);
-                        session.video_codec = codec.clone();
-                        session.video_res = format!("{vw}x{vh}");
-                        tracing::info!(
-                            url = %session.redacted_url,
-                            connect_ms = ms,
-                            codec = %codec,
-                            width = vw,
-                            height = vh,
-                            hwdec = %hwdec,
-                            "Live stream first frame rendered"
-                        );
-                    }
-                    let win_elapsed = session.window_started_at.elapsed();
-                    if win_elapsed >= Duration::from_secs(5) {
-                        session.fps = session.frames_in_window as f64 / win_elapsed.as_secs_f64();
-                        if let Some(bps) = session.core.get_property_i64("video-bitrate") {
-                            session.bitrate_kbps = bps / 1000;
+                            .get_property_string("hwdec-current")
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "none".to_string());
+                        session.frames_rendered += 1;
+                        session.frames_in_window += 1;
+                        session.hwdec_current = hwdec.clone();
+                        if session.first_frame_ms.is_none() {
+                            let ms = session.opened_at.elapsed().as_millis() as u64;
+                            let codec = session
+                                .core
+                                .get_property_string("video-codec")
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "unknown".to_string());
+                            session.first_frame_ms = Some(ms);
+                            session.video_codec = codec.clone();
+                            session.video_res = format!("{vw}x{vh}");
+                            tracing::info!(
+                                url = %session.redacted_url,
+                                connect_ms = ms,
+                                codec = %codec,
+                                width = vw,
+                                height = vh,
+                                hwdec = %hwdec,
+                                "Live stream first frame rendered"
+                            );
                         }
-                        session.frames_in_window = 0;
-                        session.window_started_at = now_inst;
+                        let win_elapsed = session.window_started_at.elapsed();
+                        if win_elapsed >= Duration::from_secs(5) {
+                            session.fps =
+                                session.frames_in_window as f64 / win_elapsed.as_secs_f64();
+                            if let Some(bps) = session.core.get_property_i64("video-bitrate") {
+                                session.bitrate_kbps = bps / 1000;
+                            }
+                            if let Some(codec) = session
+                                .core
+                                .get_property_string("video-codec")
+                                .filter(|s| !s.is_empty())
+                            {
+                                session.video_codec = codec;
+                            }
+                            session.video_res = format!("{vw}x{vh}");
+                            session.frames_in_window = 0;
+                            session.window_started_at = now_inst;
+                        }
+                        session.health.on_frame_presented(
+                            session.health.generation,
+                            now_ms,
+                            &hwdec,
+                        );
+                        session.next_retry_at = None;
+                        self.retry_attempts.remove(key);
                     }
-                    session
-                        .health
-                        .on_frame_presented(session.health.generation, now_ms, &hwdec);
-                    session.next_retry_at = None;
-                    self.retry_attempts.remove(key);
                 }
             } else {
                 session.health.check_stale(now_ms);
