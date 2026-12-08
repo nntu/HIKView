@@ -296,3 +296,26 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         .corner_radius(CornerRadius::same(6));
     ui.add(btn)
 }
+
+/// Renders a semantic tinted button (e.g. green=play/scan, amber=edit/zoom, red=delete/stop).
+pub fn colored_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
+    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34);
+    let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 145);
+    let btn = egui::Button::new(egui::RichText::new(label).color(color).strong())
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(6));
+    ui.add(btn)
+}
+
+/// Renders a compact semantic tinted small button for cards, trees, and tile footers.
+pub fn colored_small_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
+    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32);
+    let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 135);
+    let btn = egui::Button::new(egui::RichText::new(label).size(11.0).color(color).strong())
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .min_size(Vec2::new(0.0, 20.0))
+        .corner_radius(CornerRadius::same(5));
+    ui.add(btn)
+}

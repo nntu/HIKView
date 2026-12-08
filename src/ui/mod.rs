@@ -30,7 +30,8 @@ use crate::providers::manual::ManualChannelSpec;
 use crate::storage::repositories::CryptoMode;
 use crate::ui::theme::{
     ACCENT_BLUE, BG_CANVAS, BG_SURFACE, BORDER_SUBTLE, STATUS_ERR, STATUS_MUTED, STATUS_OK,
-    STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, primary_button, status_pill,
+    STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, colored_button, colored_small_button, primary_button,
+    status_pill,
 };
 use crate::views::{ViewDraft, ViewError};
 
@@ -351,7 +352,7 @@ impl HikViewApp {
                                 self.controller.settings.rtsp_transport,
                             ));
                         }
-                        if ui.button(&t.btn_backup_db).clicked() {
+                        if colored_button(ui, &t.btn_backup_db, STATUS_WARN).clicked() {
                             self.controller.backup_database_now();
                         }
                         if primary_button(ui, &t.btn_add_nvr).clicked() {
@@ -361,7 +362,7 @@ impl HikViewApp {
                             self.view_draft = None;
                             self.nvr_form = Some(NvrFormState::new_blank());
                         }
-                        if ui.button(&t.btn_new_view).clicked() {
+                        if colored_button(ui, &t.btn_new_view, STATUS_OK).clicked() {
                             let order = self.controller.views.len() as i64;
                             self.playback_camera_id = None;
                             self.playback.stop();
@@ -425,57 +426,70 @@ impl HikViewApp {
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(8, 5))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let prefix = if is_startup { "★ " } else { "" };
-                                    let label = format!("{prefix}{}", view.name);
-                                    if ui
-                                        .selectable_label(
-                                            is_active,
-                                            egui::RichText::new(label).strong(),
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        let prefix = if is_startup { "★ " } else { "" };
+                                        let label = format!("{prefix}{}", view.name);
+                                        if ui
+                                            .selectable_label(
+                                                is_active,
+                                                egui::RichText::new(label).strong(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.switch_to_view(view.id);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                status_pill(
+                                                    ui,
+                                                    &format!("{}ch", view.layout.count()),
+                                                    if is_active {
+                                                        ACCENT_BLUE
+                                                    } else {
+                                                        STATUS_MUTED
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        if colored_small_button(ui, &t.btn_edit, STATUS_WARN)
+                                            .clicked()
+                                        {
+                                            self.playback_camera_id = None;
+                                            self.playback.stop();
+                                            self.view_draft = Some(ViewDraft::from_saved(view));
+                                            self.selected_slot = Some(0);
+                                        }
+                                        if colored_small_button(ui, &t.btn_dup, ACCENT_BLUE)
+                                            .clicked()
+                                        {
+                                            self.controller.duplicate_view(
+                                                view.id,
+                                                format!("{} ({})", view.name, t.copy_suffix),
+                                                ctx,
+                                            );
+                                        }
+                                        if colored_small_button(
+                                            ui,
+                                            if is_startup { &t.btn_unpin } else { &t.btn_pin },
+                                            if is_startup { STATUS_OK } else { STATUS_MUTED },
                                         )
                                         .clicked()
-                                    {
-                                        self.switch_to_view(view.id);
-                                    }
-                                    status_pill(
-                                        ui,
-                                        &format!("{}ch", view.layout.count()),
-                                        if is_active { ACCENT_BLUE } else { STATUS_MUTED },
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button(&t.btn_del).clicked() {
-                                                self.pending_delete_view =
-                                                    Some((view.id, view.name.clone()));
-                                            }
-                                            if ui
-                                                .small_button(if is_startup {
-                                                    &t.btn_unpin
-                                                } else {
-                                                    &t.btn_pin
-                                                })
-                                                .clicked()
-                                            {
-                                                let next =
-                                                    if is_startup { None } else { Some(view.id) };
-                                                self.controller.set_startup_view(next, ctx);
-                                            }
-                                            if ui.small_button(&t.btn_dup).clicked() {
-                                                self.controller.duplicate_view(
-                                                    view.id,
-                                                    format!("{} ({})", view.name, t.copy_suffix),
-                                                    ctx,
-                                                );
-                                            }
-                                            if ui.small_button(&t.btn_edit).clicked() {
-                                                self.playback_camera_id = None;
-                                                self.playback.stop();
-                                                self.view_draft = Some(ViewDraft::from_saved(view));
-                                                self.selected_slot = Some(0);
-                                            }
-                                        },
-                                    );
+                                        {
+                                            let next =
+                                                if is_startup { None } else { Some(view.id) };
+                                            self.controller.set_startup_view(next, ctx);
+                                        }
+                                        if colored_small_button(ui, &t.btn_del, STATUS_ERR)
+                                            .clicked()
+                                        {
+                                            self.pending_delete_view =
+                                                Some((view.id, view.name.clone()));
+                                        }
+                                    });
                                 });
                             });
                     }
@@ -569,13 +583,17 @@ impl HikViewApp {
                                 );
 
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.small_button(&t.btn_test).clicked() {
+                                    if colored_small_button(ui, &t.btn_test, ACCENT_BLUE).clicked()
+                                    {
                                         self.controller.test_device(dev.id, ctx);
                                     }
-                                    if ui.small_button(&t.btn_discover).clicked() {
+                                    if colored_small_button(ui, &t.btn_discover, STATUS_OK)
+                                        .clicked()
+                                    {
                                         self.controller.discover_device(dev.id, ctx);
                                     }
-                                    if ui.small_button(&t.btn_add_cam).clicked() {
+                                    if colored_small_button(ui, &t.btn_add_cam, STATUS_OK).clicked()
+                                    {
                                         self.manual_form = Some(ManualCamFormState {
                                             device_id: dev.id,
                                             device_name: dev.name.clone(),
@@ -586,14 +604,15 @@ impl HikViewApp {
                                             local_error: None,
                                         });
                                     }
-                                    if ui.small_button(&t.btn_edit).clicked() {
+                                    if colored_small_button(ui, &t.btn_edit, STATUS_WARN).clicked()
+                                    {
                                         self.show_about = false;
                                         self.playback_camera_id = None;
                                         self.playback.stop();
                                         self.view_draft = None;
                                         self.nvr_form = Some(NvrFormState::from_device(dev));
                                     }
-                                    if ui.small_button(&t.btn_del).clicked() {
+                                    if colored_small_button(ui, &t.btn_del, STATUS_ERR).clicked() {
                                         self.controller.request_delete_preview(
                                             dev.id,
                                             dev.name.clone(),
@@ -637,7 +656,13 @@ impl HikViewApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui.small_button(&t.btn_alias).clicked() {
+                                                if colored_small_button(
+                                                    ui,
+                                                    &t.btn_alias,
+                                                    STATUS_WARN,
+                                                )
+                                                .clicked()
+                                                {
                                                     self.alias_form = Some((
                                                         cam.id,
                                                         cam.name.clone(),
@@ -645,7 +670,12 @@ impl HikViewApp {
                                                     ));
                                                 }
                                                 if !in_editor
-                                                    && ui.small_button(&t.btn_play).clicked()
+                                                    && colored_small_button(
+                                                        ui,
+                                                        &t.btn_play,
+                                                        STATUS_OK,
+                                                    )
+                                                    .clicked()
                                                 {
                                                     let devs =
                                                         Arc::clone(&self.controller.devices_by_id);
@@ -933,11 +963,20 @@ impl HikViewApp {
         } else {
             view.layout.cols()
         };
-        let tile_w = ((avail.x - (cols as f32) * 6.0) / cols as f32).max(140.0);
-        let tile_h = ((avail.y - 48.0 - (cols as f32) * 6.0) / cols as f32).max(100.0);
-        let due_reconnect = self
-            .live
-            .tick_and_render(ctx, frame, tile_w as i32, tile_h as i32);
+        let rows = cols;
+        let spacing = 4.0_f32;
+        let header_h = 34.0_f32;
+        let frame_pad = 10.0_f32; // Margin::same(4)*2 + Stroke 1*2
+        let tile_w = (((avail.x - spacing * (cols as f32 - 1.0)) / cols as f32) - frame_pad)
+            .floor()
+            .max(100.0);
+        let tile_h = (((avail.y - header_h - spacing * (rows as f32 - 1.0)) / rows as f32)
+            - frame_pad)
+            .floor()
+            .max(80.0);
+        let video_w = (tile_w - 2.0).max(64.0) as i32;
+        let video_h = (tile_h - 28.0).max(48.0) as i32;
+        let due_reconnect = self.live.tick_and_render(ctx, frame, video_w, video_h);
         if !due_reconnect.is_empty() {
             self.controller.live_dirty = true;
         }
@@ -950,13 +989,13 @@ impl HikViewApp {
                 ACCENT_BLUE,
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(&t.btn_reload).clicked() {
+                if colored_button(ui, &t.btn_reload, ACCENT_BLUE).clicked() {
                     self.controller.live_dirty = true;
                 }
-                if ui.button(&t.btn_stop_all).clicked() {
+                if colored_button(ui, &t.btn_stop_all, STATUS_ERR).clicked() {
                     self.live.stop_all();
                 }
-                if ui.button(&t.btn_edit_view).clicked() {
+                if colored_button(ui, &t.btn_edit_view, STATUS_WARN).clicked() {
                     self.view_draft = Some(ViewDraft::from_saved(&view));
                     self.selected_slot = Some(0);
                 }
@@ -1029,85 +1068,116 @@ impl HikViewApp {
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(4))
             .show(ui, |ui| {
-                ui.set_min_size(egui::vec2(w, h));
-                ui.set_max_size(egui::vec2(w, h));
+                ui.vertical(|ui| {
+                    ui.set_min_size(egui::vec2(w, h));
+                    ui.set_max_size(egui::vec2(w, h));
 
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(&cam_title)
-                            .size(11.5)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    match &status {
-                        SlotStatus::Active(key) => {
-                            if let Some(state) = self.live.session_state(key) {
-                                let (badge, color) = match state {
-                                    StreamLifecycleState::Playing { hwdec, .. } => {
-                                        (format!("LIVE · {hwdec}"), STATUS_OK)
-                                    }
-                                    StreamLifecycleState::Stale { last_frame_ms } => {
-                                        (format!("STALE @{last_frame_ms}ms"), STATUS_WARN)
-                                    }
-                                    StreamLifecycleState::AuthError(_) => {
-                                        (t.slot_auth_err.to_string(), STATUS_ERR)
-                                    }
-                                    StreamLifecycleState::Reconnecting { attempt, .. } => {
-                                        (format!("RETRY #{attempt}"), STATUS_WARN)
-                                    }
-                                    other => (other.label().to_string(), ACCENT_BLUE),
+                    let footer_h = 24.0_f32;
+                    let body_size = egui::vec2(w.max(64.0), (h - footer_h - 4.0).max(48.0));
+
+                    if let SlotStatus::Active(ref key) = status
+                        && let Some(tex_id) = self.live.session_texture_id(key)
+                    {
+                        ui.image(egui::load::SizedTexture::new(tex_id, body_size));
+                    } else {
+                        ui.allocate_ui(body_size, |ui| {
+                            ui.centered_and_justified(|ui| {
+                                let msg = match status {
+                                    SlotStatus::Empty => t.slot_empty_body.as_str(),
+                                    SlotStatus::CameraUnavailable(ref r) => r.as_str(),
+                                    SlotStatus::BudgetExceeded => t.slot_budget_body.as_str(),
+                                    SlotStatus::MediaLibraryMissing(ref e) => e.as_str(),
+                                    SlotStatus::Active(_) => t.slot_connecting.as_str(),
                                 };
-                                status_pill(ui, &badge, color);
-                            }
+                                ui.label(egui::RichText::new(msg).size(12.0).color(TEXT_MUTED));
+                            });
+                        });
+                    }
+
+                    ui.add_space(2.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(w, footer_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if !is_fullscreen && ui.small_button(&t.btn_full).clicked() {
-                                        self.fullscreen_slot = Some(pos);
-                                        self.controller.live_dirty = true;
+                                    if matches!(status, SlotStatus::Active(_)) {
+                                        if !is_fullscreen
+                                            && colored_small_button(ui, &t.btn_full, ACCENT_BLUE)
+                                                .clicked()
+                                        {
+                                            self.fullscreen_slot = Some(pos);
+                                            self.controller.live_dirty = true;
+                                        }
+                                        if let Some(cid) = camera_id
+                                            && colored_small_button(ui, &t.btn_play, STATUS_OK)
+                                                .clicked()
+                                        {
+                                            self.enter_playback(cid, devices, cameras, ctx, false);
+                                        }
                                     }
-                                    if let Some(cid) = camera_id
-                                        && ui.small_button(&t.btn_play).clicked()
-                                    {
-                                        self.enter_playback(cid, devices, cameras, ctx, false);
+
+                                    match &status {
+                                        SlotStatus::Active(key) => {
+                                            if let Some(state) = self.live.session_state(key) {
+                                                let (badge, color) = match state {
+                                                    StreamLifecycleState::Playing {
+                                                        hwdec, ..
+                                                    } => (format!("LIVE · {hwdec}"), STATUS_OK),
+                                                    StreamLifecycleState::Stale {
+                                                        last_frame_ms,
+                                                    } => (
+                                                        format!("STALE @{last_frame_ms}ms"),
+                                                        STATUS_WARN,
+                                                    ),
+                                                    StreamLifecycleState::AuthError(_) => {
+                                                        (t.slot_auth_err.to_string(), STATUS_ERR)
+                                                    }
+                                                    StreamLifecycleState::Reconnecting {
+                                                        attempt,
+                                                        ..
+                                                    } => (format!("RETRY #{attempt}"), STATUS_WARN),
+                                                    other => {
+                                                        (other.label().to_string(), ACCENT_BLUE)
+                                                    }
+                                                };
+                                                status_pill(ui, &badge, color);
+                                            }
+                                        }
+                                        SlotStatus::Empty => {
+                                            status_pill(ui, &t.slot_empty_badge, STATUS_MUTED);
+                                        }
+                                        SlotStatus::CameraUnavailable(_) => {
+                                            status_pill(ui, &t.slot_unavailable, STATUS_WARN);
+                                        }
+                                        SlotStatus::BudgetExceeded => {
+                                            status_pill(ui, &t.slot_budget_cap, STATUS_ERR);
+                                        }
+                                        SlotStatus::MediaLibraryMissing(_) => {
+                                            status_pill(ui, &t.slot_no_libmpv, STATUS_ERR);
+                                        }
                                     }
+
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&cam_title)
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
                                 },
                             );
-                        }
-                        SlotStatus::Empty => {
-                            status_pill(ui, &t.slot_empty_badge, STATUS_MUTED);
-                        }
-                        SlotStatus::CameraUnavailable(_) => {
-                            status_pill(ui, &t.slot_unavailable, STATUS_WARN);
-                        }
-                        SlotStatus::BudgetExceeded => {
-                            status_pill(ui, &t.slot_budget_cap, STATUS_ERR);
-                        }
-                        SlotStatus::MediaLibraryMissing(_) => {
-                            status_pill(ui, &t.slot_no_libmpv, STATUS_ERR);
-                        }
-                    }
+                        },
+                    );
                 });
-
-                let body_size = egui::vec2((w - 8.0).max(64.0), (h - 32.0).max(48.0));
-                if let SlotStatus::Active(ref key) = status
-                    && let Some(tex_id) = self.live.session_texture_id(key)
-                {
-                    ui.image(egui::load::SizedTexture::new(tex_id, body_size));
-                } else {
-                    ui.allocate_ui(body_size, |ui| {
-                        ui.centered_and_justified(|ui| {
-                            let msg = match status {
-                                SlotStatus::Empty => t.slot_empty_body.as_str(),
-                                SlotStatus::CameraUnavailable(ref r) => r.as_str(),
-                                SlotStatus::BudgetExceeded => t.slot_budget_body.as_str(),
-                                SlotStatus::MediaLibraryMissing(ref e) => e.as_str(),
-                                SlotStatus::Active(_) => t.slot_connecting.as_str(),
-                            };
-                            ui.label(egui::RichText::new(msg).size(12.0).color(TEXT_MUTED));
-                        });
-                    });
-                }
             });
     }
 
