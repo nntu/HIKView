@@ -205,15 +205,18 @@ impl PlaybackManager {
         }
 
         if let Some(session) = &mut self.session {
+            let mut ended_or_errored = false;
             if let Some(end_ev) = session.core.poll_end_file() {
                 match end_ev {
                     MpvEndFileEvent::Eof => {
                         tracing::info!(url = %session.redacted_url, "Playback reached EOF");
                         self.state = PlaybackState::Ended;
+                        ended_or_errored = true;
                     }
                     MpvEndFileEvent::Error(err) => {
                         tracing::warn!(url = %session.redacted_url, error = %err, "Playback stream error");
                         self.state = PlaybackState::SearchFailed(err);
+                        ended_or_errored = true;
                     }
                     MpvEndFileEvent::Other(_) => {}
                 }
@@ -223,15 +226,29 @@ impl PlaybackManager {
                 .ensure_size(frame, view_w.max(64), view_h.max(64));
             if session.render_ctx.take_needs_render()
                 && session.tile.render(&session.render_ctx).is_ok()
+                && !ended_or_errored
             {
-                let hwdec = session
+                let vw = session
                     .core
-                    .get_property_string("hwdec-current")
-                    .unwrap_or_else(|| "none".to_string());
-                self.state = PlaybackState::Playing {
-                    hwdec,
-                    paused: session.paused,
-                };
+                    .get_property_i64("video-params/w")
+                    .or_else(|| session.core.get_property_i64("width"))
+                    .unwrap_or(0);
+                let vh = session
+                    .core
+                    .get_property_i64("video-params/h")
+                    .or_else(|| session.core.get_property_i64("height"))
+                    .unwrap_or(0);
+                if vw > 0 && vh > 0 {
+                    let hwdec = session
+                        .core
+                        .get_property_string("hwdec-current")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "none".to_string());
+                    self.state = PlaybackState::Playing {
+                        hwdec,
+                        paused: session.paused,
+                    };
+                }
             }
         }
     }

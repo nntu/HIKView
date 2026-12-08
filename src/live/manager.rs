@@ -301,17 +301,28 @@ impl LiveManager {
                     .insert(*pos, SlotStatus::Active(open_key.clone()));
             }
             let prev_attempt = self.retry_attempts.get(&open_key).copied().unwrap_or(0);
-            if let Ok(session) = Self::open_session(
+            match Self::open_session(
                 ctx,
                 frame,
                 lib.clone(),
                 raw_url,
                 redacted.clone(),
-                owners,
+                owners.clone(),
                 rtsp_transport,
                 prev_attempt,
             ) {
-                self.sessions.insert(open_key, session);
+                Ok(session) => {
+                    self.sessions.insert(open_key, session);
+                }
+                Err(err) => {
+                    tracing::warn!(url = %redacted, error = %err, "failed to initialize Live stream session");
+                    for pos in owners {
+                        self.slot_statuses.insert(
+                            pos,
+                            SlotStatus::MediaLibraryMissing(format!("Stream init failed: {err}")),
+                        );
+                    }
+                }
             }
         }
     }

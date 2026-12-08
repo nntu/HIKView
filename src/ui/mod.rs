@@ -246,7 +246,11 @@ impl HikViewApp {
         };
 
         let search_gen = self.playback.begin_search(camera_id);
-        let tz_offset = Local::now().offset().local_minus_utc();
+        let tz_offset = window
+            .start_utc
+            .with_timezone(&Local)
+            .offset()
+            .local_minus_utc();
         let key = CalendarCacheKey {
             device_id: dev.id,
             camera_id: cam.id,
@@ -1614,7 +1618,7 @@ impl HikViewApp {
                     ui.horizontal(|ui| {
                         if primary_button(ui, &t.btn_save_and_switch).clicked() {
                             if let Some(draft) = self.view_draft.take() {
-                                self.controller.save_view_draft(draft, ctx);
+                                let _ = self.controller.save_view_draft_blocking(&draft);
                             } else if let Some(dirty_id) = self.live_view_dirty.take()
                                 && let Some(v) = self
                                     .controller
@@ -2461,7 +2465,6 @@ impl HikViewApp {
 
         // Month calendar strip highlighting cached days with recordings
         if let (Some(c), Some(d)) = (cam, dev) {
-            let tz_offset = Local::now().offset().local_minus_utc();
             let now_inst = Instant::now();
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -2477,6 +2480,10 @@ impl HikViewApp {
                     ) else {
                         continue;
                     };
+                    let tz_offset = LocalDayWindow::from_date_and_tz(date, &Local).map_or_else(
+                        || Local::now().offset().local_minus_utc(),
+                        |w| w.start_utc.with_timezone(&Local).offset().local_minus_utc(),
+                    );
                     let key = CalendarCacheKey {
                         device_id: d.id,
                         camera_id: c.id,

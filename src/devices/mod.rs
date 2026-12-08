@@ -70,7 +70,7 @@ impl DeviceManager {
         let mut map = self
             .generations
             .lock()
-            .expect("device generation lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.entry(device_id)
             .or_insert_with(|| Arc::new(AtomicU64::new(1)))
             .clone()
