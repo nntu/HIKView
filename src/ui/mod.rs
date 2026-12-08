@@ -865,120 +865,129 @@ impl HikViewApp {
         ui.add_space(8.0);
 
         let cols = draft.layout.cols();
+        let rows = cols;
         let total = draft.layout.count() as usize;
+        let gap = 6.0_f32;
         let avail = ui.available_size();
-        let cell_w = ((avail.x - (cols as f32) * 8.0) / cols as f32).max(140.0);
-        let cell_h = ((avail.y - (cols as f32) * 8.0) / cols as f32).max(96.0);
+        let grid_w = avail.x.max((cols as f32) * 140.0);
+        let grid_h = avail.y.max((rows as f32) * 96.0);
+        let (grid_rect, _) =
+            ui.allocate_exact_size(egui::vec2(grid_w, grid_h), egui::Sense::hover());
 
-        egui::Grid::new("view_editor_grid")
-            .spacing([8.0, 8.0])
-            .show(ui, |ui| {
-                for idx in 0..total {
-                    let pos = idx as u8;
-                    let is_selected = self.selected_slot == Some(pos);
-                    let slot = draft.slot_at(pos).cloned();
+        let cell_w =
+            ((grid_rect.width() - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(1.0);
+        let cell_h =
+            ((grid_rect.height() - gap * (rows.saturating_sub(1) as f32)) / rows as f32).max(1.0);
 
-                    let frame = egui::Frame::NONE
-                        .fill(BG_SURFACE)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(8))
-                        .stroke(if is_selected {
-                            Stroke::new(2.0, ACCENT_BLUE)
-                        } else {
-                            Stroke::new(1.0, BORDER_SUBTLE)
-                        });
+        for idx in 0..total {
+            let row = idx / cols;
+            let col = idx % cols;
+            let x = grid_rect.min.x + col as f32 * (cell_w + gap);
+            let y = grid_rect.min.y + row as f32 * (cell_h + gap);
+            let cell_rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cell_w, cell_h));
+            let pos = idx as u8;
+            let is_selected = self.selected_slot == Some(pos);
+            let slot = draft.slot_at(pos).cloned();
 
-                    let (_, payload) = ui.dnd_drop_zone::<DragPayload, _>(frame, |ui| {
-                        ui.set_min_size(egui::vec2(cell_w, cell_h));
-                        ui.set_max_size(egui::vec2(cell_w, cell_h));
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(
-                                    is_selected,
-                                    egui::RichText::new(format!(
-                                        "{} {:02}",
-                                        t.slot_prefix,
-                                        pos + 1
-                                    ))
-                                    .size(11.5)
-                                    .strong(),
-                                )
-                                .clicked()
-                            {
-                                self.selected_slot = Some(pos);
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if slot.as_ref().and_then(|s| s.camera_id).is_some()
-                                        && ui.small_button("×").clicked()
-                                    {
-                                        let _ = draft.clear_slot(pos);
-                                    }
-                                },
-                            );
-                        });
+            let mut cell_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(cell_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            cell_ui.set_clip_rect(cell_rect);
 
-                        ui.add_space(4.0);
-                        let (cam_label, is_empty) = match slot.as_ref().and_then(|s| s.camera_id) {
-                            Some(cid) => (
-                                cameras
-                                    .get(&cid)
-                                    .map(|c| format!("CH {} · {}", c.channel_id, c.display_name()))
-                                    .unwrap_or_else(|| format!("{} {cid}", t.missing_camera)),
-                                false,
-                            ),
-                            None => (t.drop_or_click_cam.to_string(), true),
-                        };
+            let frame = egui::Frame::NONE
+                .fill(BG_SURFACE)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(8))
+                .stroke(if is_selected {
+                    Stroke::new(2.0, ACCENT_BLUE)
+                } else {
+                    Stroke::new(1.0, BORDER_SUBTLE)
+                });
 
-                        ui.dnd_drag_source(
-                            ui.make_persistent_id(("slot_drag", pos)),
-                            DragPayload::Slot(pos),
-                            |ui| {
-                                ui.label(egui::RichText::new(cam_label).color(if is_empty {
-                                    TEXT_MUTED
-                                } else {
-                                    TEXT_PRIMARY
-                                }));
-                            },
-                        );
-
-                        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                            let current_q = slot.map(|s| s.quality).unwrap_or(StreamQuality::Auto);
-                            ui.horizontal(|ui| {
-                                for q in
-                                    [StreamQuality::Auto, StreamQuality::Main, StreamQuality::Sub]
-                                {
-                                    let label = match q {
-                                        StreamQuality::Auto => &t.quality_auto,
-                                        StreamQuality::Main => &t.quality_main,
-                                        StreamQuality::Sub => &t.quality_sub,
-                                    };
-                                    if ui.selectable_label(current_q == q, label).clicked() {
-                                        let _ = draft.set_slot_quality(pos, q);
-                                    }
-                                }
-                            });
-                        });
-                    });
-
-                    if let Some(dropped) = payload {
-                        match *dropped {
-                            DragPayload::Camera(cam_id) => {
-                                let _ = draft.assign_camera(pos, cam_id, StreamQuality::Auto);
-                            }
-                            DragPayload::Slot(src_pos) => {
-                                let _ = draft.swap_slots(src_pos, pos);
-                            }
-                        }
+            let (_, payload) = cell_ui.dnd_drop_zone::<DragPayload, _>(frame, |ui| {
+                let inner_w = (cell_w - 16.0).max(40.0);
+                let inner_h = (cell_h - 16.0).max(40.0);
+                ui.set_min_size(egui::vec2(inner_w, inner_h));
+                ui.set_max_size(egui::vec2(inner_w, inner_h));
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            is_selected,
+                            egui::RichText::new(format!("{} {:02}", t.slot_prefix, pos + 1))
+                                .size(11.5)
+                                .strong(),
+                        )
+                        .clicked()
+                    {
                         self.selected_slot = Some(pos);
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if slot.as_ref().and_then(|s| s.camera_id).is_some()
+                            && ui.small_button("×").clicked()
+                        {
+                            let _ = draft.clear_slot(pos);
+                        }
+                    });
+                });
 
-                    if (idx + 1) % cols == 0 {
-                        ui.end_row();
+                ui.add_space(4.0);
+                let (cam_label, is_empty) = match slot.as_ref().and_then(|s| s.camera_id) {
+                    Some(cid) => (
+                        cameras
+                            .get(&cid)
+                            .map(|c| format!("CH {} · {}", c.channel_id, c.display_name()))
+                            .unwrap_or_else(|| format!("{} {cid}", t.missing_camera)),
+                        false,
+                    ),
+                    None => (t.drop_or_click_cam.to_string(), true),
+                };
+
+                ui.dnd_drag_source(
+                    ui.make_persistent_id(("slot_drag", pos)),
+                    DragPayload::Slot(pos),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(cam_label).color(if is_empty {
+                                TEXT_MUTED
+                            } else {
+                                TEXT_PRIMARY
+                            }))
+                            .truncate(),
+                        );
+                    },
+                );
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    let current_q = slot.map(|s| s.quality).unwrap_or(StreamQuality::Auto);
+                    ui.horizontal(|ui| {
+                        for q in [StreamQuality::Auto, StreamQuality::Main, StreamQuality::Sub] {
+                            let label = match q {
+                                StreamQuality::Auto => &t.quality_auto,
+                                StreamQuality::Main => &t.quality_main,
+                                StreamQuality::Sub => &t.quality_sub,
+                            };
+                            if ui.selectable_label(current_q == q, label).clicked() {
+                                let _ = draft.set_slot_quality(pos, q);
+                            }
+                        }
+                    });
+                });
+            });
+
+            if let Some(dropped) = payload {
+                match *dropped {
+                    DragPayload::Camera(cam_id) => {
+                        let _ = draft.assign_camera(pos, cam_id, StreamQuality::Auto);
+                    }
+                    DragPayload::Slot(src_pos) => {
+                        let _ = draft.swap_slots(src_pos, pos);
                     }
                 }
-            });
+                self.selected_slot = Some(pos);
+            }
+        }
 
         if keep_open {
             self.view_draft = Some(draft);
