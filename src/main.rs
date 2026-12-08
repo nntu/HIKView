@@ -143,7 +143,39 @@ fn init_logging() -> (Option<PathBuf>, bool) {
     (ini_path, debug_enabled)
 }
 
-fn main() -> eframe::Result<()> {
+#[cfg(windows)]
+fn show_startup_error_dialog(title: &str, message: &str) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            utype: u32,
+        ) -> i32;
+    }
+
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    let text_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Valid null-terminated UTF-16 strings passed to MessageBoxW.
+    unsafe {
+        MessageBoxW(
+            core::ptr::null_mut(),
+            text_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_startup_error_dialog(_title: &str, message: &str) {
+    eprintln!("{message}");
+}
+
+fn main() {
     let (ini_path, debug_enabled) = init_logging();
     tracing::info!(
         version = env!("HIKVIEW_FULL_VERSION"),
@@ -165,7 +197,7 @@ fn main() -> eframe::Result<()> {
         Ok(c) => c,
         Err(err) => {
             tracing::error!("{err}");
-            eprintln!("HikView startup error: {err}");
+            show_startup_error_dialog("HikView Startup Error", &err.to_string());
             std::process::exit(1);
         }
     };
@@ -182,9 +214,24 @@ fn main() -> eframe::Result<()> {
     };
 
     let app_title = format!("HikView v{}", env!("HIKVIEW_FULL_VERSION"));
-    eframe::run_native(
+    if let Err(err) = eframe::run_native(
         &app_title,
         options,
         Box::new(move |_cc| Ok(Box::new(HikViewApp::new(controller, debug_enabled)))),
-    )
+    ) {
+        let msg = if err.to_string().contains("opengl 2.0+") {
+            format!(
+                "HikView cannot start because OpenGL 2.0+ is not available on this display session:\n{err}\n\n\
+                 Possible causes & fixes:\n\
+                 1. Remote Desktop (RDP): Windows falls back to GDI Generic OpenGL 1.1.\n\
+                    -> Enable 'Use hardware graphics adapters for all Remote Desktop Services sessions' in gpedit.msc, or run on the physical screen.\n\
+                 2. Missing GPU driver / VM: Update Intel/AMD/NVIDIA graphics driver, or place 64-bit Mesa3D opengl32.dll next to hikview.exe."
+            )
+        } else {
+            format!("HikView UI failed to start:\n{err}")
+        };
+        tracing::error!("{msg}");
+        show_startup_error_dialog("HikView Graphics Error", &msg);
+        std::process::exit(1);
+    }
 }
