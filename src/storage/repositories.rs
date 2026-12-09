@@ -596,6 +596,27 @@ pub fn update_camera_alias(
     Ok(())
 }
 
+pub fn update_camera_name_and_alias(
+    conn: &Connection,
+    camera_id: Uuid,
+    name: Option<&str>,
+    alias: Option<&str>,
+) -> Result<(), StorageError> {
+    let Some(clean_name) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return update_camera_alias(conn, camera_id, alias);
+    };
+    let clean_alias = alias.map(str::trim).filter(|s| !s.is_empty());
+    let now = now_rfc3339();
+    let affected = conn.execute(
+        "UPDATE cameras SET name = ?2, alias = ?3, updated_at = ?4 WHERE id = ?1",
+        params![camera_id.to_string(), clean_name, clean_alias, now],
+    )?;
+    if affected == 0 {
+        return Err(StorageError::NotFound("camera"));
+    }
+    Ok(())
+}
+
 pub fn list_cameras_for_device(
     conn: &Connection,
     device_id: Uuid,

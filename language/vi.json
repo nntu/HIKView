@@ -123,6 +123,8 @@
   "btn_save": "Lưu",
   "dlg_alias_prefix": "Đặt biệt danh Camera",
   "label_alias_hint": "Tên hiển thị tùy chỉnh (để trống để dùng tên gốc):",
+  "chk_rename_sync_nvr": "Cập nhật cả tên kênh trên NVR/Thiết bị (ISAPI)",
+  "chk_rename_sync_osd": "Cập nhật cả Camera Name OSD (nếu thiết bị hỗ trợ)",
   "dlg_settings_title": "Cài đặt & Bảo trì",
   "label_language": "Ngôn ngữ:",
   "btn_reload_langs": "Tải lại file ngôn ngữ",

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesEnd, BytesText, Event};
+use quick_xml::{Reader, Writer};
 use reqwest::Method;
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
@@ -55,6 +55,13 @@ pub enum ProviderError {
 
     #[error("invalid or untrusted playbackURI: {0}")]
     InvalidPlaybackUri(String),
+
+    #[error("ISAPI rejected request (status {status_code}: {status_string})")]
+    IsapiRejected {
+        status_code: u32,
+        status_string: String,
+        sub_status_code: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +196,44 @@ pub struct RecordingSearchResult {
     pub pages_fetched: usize,
     pub total_matches_reported: Option<usize>,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsapiResponseStatus {
+    pub status_code: u32,
+    pub status_string: String,
+    pub sub_status_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointUpdateStatus {
+    Updated,
+    Unchanged,
+    Unsupported,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraRenameReport {
+    pub input_proxy_channel: EndpointUpdateStatus,
+    pub input_proxy_video: EndpointUpdateStatus,
+    pub osd_overlay: EndpointUpdateStatus,
+    pub warnings: Vec<String>,
+}
+
+impl CameraRenameReport {
+    pub fn any_succeeded(&self) -> bool {
+        matches!(
+            self.input_proxy_channel,
+            EndpointUpdateStatus::Updated | EndpointUpdateStatus::Unchanged
+        ) || matches!(
+            self.input_proxy_video,
+            EndpointUpdateStatus::Updated | EndpointUpdateStatus::Unchanged
+        ) || matches!(
+            self.osd_overlay,
+            EndpointUpdateStatus::Updated | EndpointUpdateStatus::Unchanged
+        )
+    }
 }
 
 pub struct IsapiClient {
@@ -396,6 +441,196 @@ impl IsapiClient {
         })
     }
 
+    /// Renames a camera across NVR InputProxy channel, video input, and optionally OSD overlay
+    /// using read-modify-write (`GET` -> update XML -> `PUT`) to preserve device settings and
+    /// skip redundant `PUT` calls when values already match or OSD has no separate name field.
+    pub async fn rename_camera(
+        &self,
+        channel_id: &str,
+        new_name: &str,
+        update_osd: bool,
+    ) -> Result<CameraRenameReport, ProviderError> {
+        let ch = channel_id.trim();
+        let clean_name = new_name.trim();
+        if ch.is_empty() || clean_name.is_empty() {
+            return Err(ProviderError::InvalidEndpoint(
+                "channel_id and new_name must not be empty".to_string(),
+            ));
+        }
+
+        let mut warnings = Vec::new();
+
+        // 1. NVR Channel Name: /ISAPI/ContentMgmt/InputProxy/channels/{id}
+        let proxy_channel_path = format!("/ISAPI/ContentMgmt/InputProxy/channels/{ch}");
+        let input_proxy_channel = self
+            .update_xml_name_endpoint(&proxy_channel_path, "name", clean_name, &mut warnings)
+            .await?;
+
+        // 2. Video Input Name: /ISAPI/ContentMgmt/InputProxy/channels/{id}/video
+        let proxy_video_path = format!("/ISAPI/ContentMgmt/InputProxy/channels/{ch}/video");
+        let input_proxy_video = self
+            .update_xml_name_endpoint(&proxy_video_path, "name", clean_name, &mut warnings)
+            .await?;
+
+        // 3. OSD Configuration:
+        // Try /ISAPI/ContentMgmt/InputProxy/channels/{id}/video/overlays when InputProxy is
+        // supported; fall back to /ISAPI/System/Video/inputs/channels/{id}/overlays/channelNameOverlay
+        // for DVRs / standalone IPCs or when InputProxy overlays is unsupported.
+        let osd_overlay = if update_osd {
+            let proxy_unsupported =
+                matches!(input_proxy_channel, EndpointUpdateStatus::Unsupported)
+                    && matches!(input_proxy_video, EndpointUpdateStatus::Unsupported);
+
+            if !proxy_unsupported {
+                let proxy_overlay_path =
+                    format!("/ISAPI/ContentMgmt/InputProxy/channels/{ch}/video/overlays");
+                let status = self
+                    .update_osd_overlay_endpoint(&proxy_overlay_path, clean_name, &mut warnings)
+                    .await?;
+                if matches!(status, EndpointUpdateStatus::Unsupported) {
+                    let direct_overlay_path = format!(
+                        "/ISAPI/System/Video/inputs/channels/{ch}/overlays/channelNameOverlay"
+                    );
+                    self.update_osd_overlay_endpoint(
+                        &direct_overlay_path,
+                        clean_name,
+                        &mut warnings,
+                    )
+                    .await?
+                } else {
+                    status
+                }
+            } else {
+                let direct_overlay_path =
+                    format!("/ISAPI/System/Video/inputs/channels/{ch}/overlays/channelNameOverlay");
+                self.update_osd_overlay_endpoint(&direct_overlay_path, clean_name, &mut warnings)
+                    .await?
+            }
+        } else {
+            EndpointUpdateStatus::Unchanged
+        };
+
+        let report = CameraRenameReport {
+            input_proxy_channel,
+            input_proxy_video,
+            osd_overlay,
+            warnings,
+        };
+
+        if !report.any_succeeded() {
+            if matches!(
+                report.input_proxy_channel,
+                EndpointUpdateStatus::Unsupported
+            ) && matches!(report.input_proxy_video, EndpointUpdateStatus::Unsupported)
+                && matches!(report.osd_overlay, EndpointUpdateStatus::Unsupported)
+            {
+                return Err(ProviderError::UnsupportedApi(404));
+            }
+            return Err(ProviderError::Network(if report.warnings.is_empty() {
+                "failed to update camera name on device".to_string()
+            } else {
+                report.warnings.join("; ")
+            }));
+        }
+
+        tracing::info!(
+            host = %self.endpoint.host,
+            channel_id = ch,
+            proxy_channel = ?report.input_proxy_channel,
+            proxy_video = ?report.input_proxy_video,
+            osd = ?report.osd_overlay,
+            "ISAPI camera rename completed"
+        );
+
+        Ok(report)
+    }
+
+    async fn update_xml_name_endpoint(
+        &self,
+        path: &str,
+        tag: &str,
+        new_name: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<EndpointUpdateStatus, ProviderError> {
+        let xml = match self.send_digest_request(Method::GET, path, None).await {
+            Ok(xml) => xml,
+            Err(ProviderError::Auth) => return Err(ProviderError::Auth),
+            Err(ProviderError::Permission) => return Err(ProviderError::Permission),
+            Err(ProviderError::UnsupportedApi(_)) => return Ok(EndpointUpdateStatus::Unsupported),
+            Err(err) => {
+                warnings.push(format!("GET {path}: {err}"));
+                return Ok(EndpointUpdateStatus::Failed(err.to_string()));
+            }
+        };
+
+        if let Some(current) = read_xml_tag_text(&xml, tag)?
+            && current == new_name
+        {
+            return Ok(EndpointUpdateStatus::Unchanged);
+        }
+
+        let Some(updated_xml) = rewrite_first_xml_tag_text(&xml, tag, new_name)? else {
+            warnings.push(format!("{path}: missing <{tag}> element"));
+            return Ok(EndpointUpdateStatus::Unsupported);
+        };
+
+        match self
+            .send_digest_request(Method::PUT, path, Some(updated_xml))
+            .await
+        {
+            Ok(resp) => {
+                check_response_status(&resp)?;
+                Ok(EndpointUpdateStatus::Updated)
+            }
+            Err(ProviderError::Auth) => Err(ProviderError::Auth),
+            Err(ProviderError::Permission) => Err(ProviderError::Permission),
+            Err(ProviderError::UnsupportedApi(_)) => Ok(EndpointUpdateStatus::Unsupported),
+            Err(err) => {
+                warnings.push(format!("PUT {path}: {err}"));
+                Ok(EndpointUpdateStatus::Failed(err.to_string()))
+            }
+        }
+    }
+
+    async fn update_osd_overlay_endpoint(
+        &self,
+        path: &str,
+        new_name: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<EndpointUpdateStatus, ProviderError> {
+        let xml = match self.send_digest_request(Method::GET, path, None).await {
+            Ok(xml) => xml,
+            Err(ProviderError::Auth) => return Err(ProviderError::Auth),
+            Err(ProviderError::Permission) => return Err(ProviderError::Permission),
+            Err(ProviderError::UnsupportedApi(_)) => return Ok(EndpointUpdateStatus::Unsupported),
+            Err(err) => {
+                warnings.push(format!("GET {path}: {err}"));
+                return Ok(EndpointUpdateStatus::Failed(err.to_string()));
+            }
+        };
+
+        let Some(updated_xml) = prepare_osd_overlay_xml(&xml, new_name)? else {
+            return Ok(EndpointUpdateStatus::Unchanged);
+        };
+
+        match self
+            .send_digest_request(Method::PUT, path, Some(updated_xml))
+            .await
+        {
+            Ok(resp) => {
+                check_response_status(&resp)?;
+                Ok(EndpointUpdateStatus::Updated)
+            }
+            Err(ProviderError::Auth) => Err(ProviderError::Auth),
+            Err(ProviderError::Permission) => Err(ProviderError::Permission),
+            Err(ProviderError::UnsupportedApi(_)) => Ok(EndpointUpdateStatus::Unsupported),
+            Err(err) => {
+                warnings.push(format!("PUT {path}: {err}"));
+                Ok(EndpointUpdateStatus::Failed(err.to_string()))
+            }
+        }
+    }
+
     async fn send_digest_request(
         &self,
         method: Method,
@@ -457,6 +692,15 @@ impl IsapiClient {
             | StatusCode::METHOD_NOT_ALLOWED
             | StatusCode::NOT_IMPLEMENTED => {
                 return Err(ProviderError::UnsupportedApi(status.as_u16()));
+            }
+            StatusCode::BAD_REQUEST => {
+                if let Ok(bytes) = final_resp.bytes().await
+                    && bytes.len() <= MAX_XML_BYTES
+                    && let Ok(text) = std::str::from_utf8(&bytes)
+                {
+                    check_response_status(text)?;
+                }
+                return Err(ProviderError::HttpStatus(status.as_u16()));
             }
             _ => return Err(ProviderError::HttpStatus(status.as_u16())),
         }
@@ -529,6 +773,276 @@ fn ensure_safe_xml(xml: &str) -> Result<(), ProviderError> {
         return Err(ProviderError::ResponseTooLarge(xml.len()));
     }
     Ok(())
+}
+
+pub fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn parse_response_status_xml(xml: &str) -> Result<Option<IsapiResponseStatus>, ProviderError> {
+    ensure_safe_xml(xml)?;
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut in_status = false;
+    let mut current_tag = String::new();
+    let mut status_code: Option<u32> = None;
+    let mut status_string: Option<String> = None;
+    let mut sub_status_code: Option<String> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if tag == "ResponseStatus" {
+                    in_status = true;
+                } else if in_status {
+                    current_tag = tag;
+                }
+            }
+            Ok(Event::Text(e)) if in_status => {
+                let text = e
+                    .unescape()
+                    .map_err(|err| ProviderError::XmlParse(err.to_string()))?
+                    .trim()
+                    .to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                match current_tag.as_str() {
+                    "statusCode" => status_code = text.parse::<u32>().ok(),
+                    "statusString" => status_string = Some(text),
+                    "subStatusCode" => sub_status_code = Some(text),
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if tag == "ResponseStatus" {
+                    break;
+                }
+                current_tag.clear();
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(ProviderError::XmlParse("DOCTYPE not allowed".to_string()));
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(ProviderError::XmlParse(err.to_string())),
+            _ => {}
+        }
+    }
+
+    if !in_status {
+        return Ok(None);
+    }
+
+    Ok(Some(IsapiResponseStatus {
+        status_code: status_code.unwrap_or(1),
+        status_string: status_string.unwrap_or_else(|| "OK".to_string()),
+        sub_status_code,
+    }))
+}
+
+pub fn check_response_status(xml: &str) -> Result<(), ProviderError> {
+    if let Some(status) = parse_response_status_xml(xml)?
+        && status.status_code != 1
+    {
+        return Err(ProviderError::IsapiRejected {
+            status_code: status.status_code,
+            status_string: status.status_string,
+            sub_status_code: status.sub_status_code,
+        });
+    }
+    Ok(())
+}
+
+pub fn read_xml_tag_text(xml: &str, target_tag: &str) -> Result<Option<String>, ProviderError> {
+    ensure_safe_xml(xml)?;
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut capturing = false;
+    let mut buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if !capturing && tag == target_tag {
+                    capturing = true;
+                    depth = 1;
+                } else if capturing {
+                    depth += 1;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if !capturing && tag == target_tag {
+                    return Ok(Some(String::new()));
+                }
+            }
+            Ok(Event::Text(e)) if capturing && depth == 1 => {
+                let text = e
+                    .unescape()
+                    .map_err(|err| ProviderError::XmlParse(err.to_string()))?;
+                buf.push_str(&text);
+            }
+            Ok(Event::End(_)) if capturing => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(Some(buf.trim().to_string()));
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(ProviderError::XmlParse("DOCTYPE not allowed".to_string()));
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(ProviderError::XmlParse(err.to_string())),
+            _ => {}
+        }
+    }
+
+    Ok(None)
+}
+
+pub fn rewrite_first_xml_tag_text(
+    xml: &str,
+    target_tag: &str,
+    new_value: &str,
+) -> Result<Option<String>, ProviderError> {
+    ensure_safe_xml(xml)?;
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(xml.len() + 64));
+
+    let mut replaced = false;
+    let mut skipping_inner = false;
+    let mut skip_depth = 0usize;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if skipping_inner {
+                    skip_depth += 1;
+                } else if !replaced && tag == target_tag {
+                    let owned = e.into_owned();
+                    writer
+                        .write_event(Event::Start(owned))
+                        .map_err(|err| ProviderError::XmlParse(err.to_string()))?;
+                    writer
+                        .write_event(Event::Text(BytesText::from_escaped(escape_xml(new_value))))
+                        .map_err(|err| ProviderError::XmlParse(err.to_string()))?;
+                    skipping_inner = true;
+                    skip_depth = 1;
+                    replaced = true;
+                } else {
+                    writer
+                        .write_event(Event::Start(e.into_owned()))
+                        .map_err(|err| ProviderError::XmlParse(err.to_string()))?;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if skipping_inner {
+                    continue;
+                } else if !replaced && tag == target_tag {
+                    let owned = e.into_owned();
+                    let name_str = String::from_utf8_lossy(owned.name().as_ref()).to_string();
+                    writer
+                        .write_event(Event::Start(owned))
+                        .map_err(|err| ProviderError::XmlParse(err.to_string()))?;
+                    writer
+                        .write_event(Event::Text(BytesText::from_escaped(escape_xml(new_value))))
+                        .map_err(|err| ProviderError::XmlParse(err.to_string()))?;
+                    writer
+                        .write_event(Event::End(BytesEnd::new(name_str)))
+                        .map_err(|err| ProviderError::XmlParse(err.to_string()))?;
+                    replaced = true;
+                } else {
+                    writer
+                        .write_event(Event::Empty(e.into_owned()))
+                        .map_err(|err| ProviderError::XmlParse(err.to_string()))?;
+                }
+            }
+            Ok(Event::End(e)) => {
+                if skipping_inner {
+                    skip_depth -= 1;
+                    if skip_depth == 0 {
+                        skipping_inner = false;
+                        writer
+                            .write_event(Event::End(e.into_owned()))
+                            .map_err(|err| ProviderError::XmlParse(err.to_string()))?;
+                    }
+                } else {
+                    writer
+                        .write_event(Event::End(e.into_owned()))
+                        .map_err(|err| ProviderError::XmlParse(err.to_string()))?;
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(ProviderError::XmlParse("DOCTYPE not allowed".to_string()));
+            }
+            Ok(Event::Eof) => break,
+            Ok(ev) => {
+                if !skipping_inner {
+                    writer
+                        .write_event(ev.into_owned())
+                        .map_err(|err| ProviderError::XmlParse(err.to_string()))?;
+                }
+            }
+            Err(err) => return Err(ProviderError::XmlParse(err.to_string())),
+        }
+    }
+
+    if !replaced {
+        return Ok(None);
+    }
+
+    String::from_utf8(writer.into_inner())
+        .map(Some)
+        .map_err(|err| ProviderError::XmlParse(err.to_string()))
+}
+
+/// Prepares an OSD overlay XML payload for `PUT`.
+/// Returns `Ok(None)` when no `PUT` is needed (e.g., `channelNameOverlay` only controls
+/// visibility/position without a name tag and is already enabled, or all fields already match).
+pub fn prepare_osd_overlay_xml(xml: &str, new_name: &str) -> Result<Option<String>, ProviderError> {
+    let mut current_xml = xml.to_string();
+    let mut changed = false;
+
+    for tag in ["channelName", "name"] {
+        if let Some(existing) = read_xml_tag_text(&current_xml, tag)? {
+            if existing != new_name
+                && let Some(updated) = rewrite_first_xml_tag_text(&current_xml, tag, new_name)?
+            {
+                current_xml = updated;
+                changed = true;
+            }
+            break;
+        }
+    }
+
+    if let Some(enabled) = read_xml_tag_text(&current_xml, "enabled")?
+        && enabled.eq_ignore_ascii_case("false")
+        && let Some(updated) = rewrite_first_xml_tag_text(&current_xml, "enabled", "true")?
+    {
+        current_xml = updated;
+        changed = true;
+    }
+
+    Ok(changed.then_some(current_xml))
 }
 
 pub fn parse_device_info_xml(xml: &str) -> Result<DeviceInfo, ProviderError> {
@@ -1152,5 +1666,41 @@ mod tests {
         )
         .expect_err("must reject mismatched host");
         assert!(matches!(err, ProviderError::InvalidPlaybackUri(_)));
+    }
+
+    #[test]
+    fn rewrites_xml_tag_and_prepares_osd_overlay_only_when_needed() {
+        let proxy_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<InputProxyChannel version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">
+  <id>1</id>
+  <name>Camera 01</name>
+</InputProxyChannel>"#;
+        let updated = rewrite_first_xml_tag_text(proxy_xml, "name", "CN01 - Cong & chinh")
+            .expect("rewrite")
+            .expect("tag exists");
+        assert!(updated.contains("<name>CN01 - Cong &amp; chinh</name>"));
+        assert!(updated.contains("<id>1</id>"));
+
+        // Firmware where channelNameOverlay has no name field and is already enabled -> no PUT needed.
+        let overlay_no_name = r#"<VideoOverlay><channelNameOverlay><enabled>true</enabled><positionX>576</positionX></channelNameOverlay></VideoOverlay>"#;
+        assert_eq!(
+            prepare_osd_overlay_xml(overlay_no_name, "CN01 - Cong chinh").expect("osd"),
+            None
+        );
+
+        // Firmware where channelNameOverlay has <channelName> and is disabled -> updates both.
+        let overlay_with_name = r#"<channelNameOverlay><enabled>false</enabled><channelName>IPC Camera</channelName></channelNameOverlay>"#;
+        let updated_osd = prepare_osd_overlay_xml(overlay_with_name, "CN01 - Cong chinh")
+            .expect("osd")
+            .expect("should update");
+        assert!(updated_osd.contains("<enabled>true</enabled>"));
+        assert!(updated_osd.contains("<channelName>CN01 - Cong chinh</channelName>"));
+
+        let err_xml = r#"<ResponseStatus><statusCode>4</statusCode><statusString>Invalid Operation</statusString><subStatusCode>badParameters</subStatusCode></ResponseStatus>"#;
+        let err = check_response_status(err_xml).expect_err("must reject statusCode 4");
+        assert!(matches!(
+            err,
+            ProviderError::IsapiRejected { status_code: 4, .. }
+        ));
     }
 }

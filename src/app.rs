@@ -498,6 +498,52 @@ impl AppController {
         });
     }
 
+    pub fn rename_camera(
+        &self,
+        camera_id: Uuid,
+        new_name: String,
+        sync_nvr: bool,
+        sync_osd: bool,
+        ctx: &egui::Context,
+    ) {
+        let Some(mgr) = self.manager.clone() else {
+            return;
+        };
+        let reach = self.reachability.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            match mgr
+                .rename_camera(camera_id, &new_name, sync_nvr, sync_osd)
+                .await
+            {
+                Ok(outcome) => {
+                    let msg = if let Some(report) = outcome.isapi_report {
+                        if report.warnings.is_empty() {
+                            format!("Renamed camera to '{}'", new_name.trim())
+                        } else {
+                            format!(
+                                "Renamed camera to '{}' (warnings: {})",
+                                new_name.trim(),
+                                report.warnings.join("; ")
+                            )
+                        }
+                    } else {
+                        "Updated camera alias".to_string()
+                    };
+                    let _ = tx.send(AppEvent::StatusMessage(msg));
+                    if let Ok(tree) = mgr.load_offline_tree(&reach).await {
+                        let _ = tx.send(AppEvent::TreeLoaded(tree));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::ErrorMessage(format!("Camera rename failed: {e}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
     pub fn save_app_settings(&mut self, settings: AppSettings, ctx: &egui::Context) {
         let vm = self.view_manager.clone();
         let tx = self.event_tx.clone();

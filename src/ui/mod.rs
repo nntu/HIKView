@@ -100,6 +100,26 @@ struct ManualCamFormState {
     local_error: Option<String>,
 }
 
+struct RenameFormState {
+    camera_id: Uuid,
+    orig_name: String,
+    name_buf: String,
+    sync_nvr: bool,
+    sync_osd: bool,
+}
+
+impl RenameFormState {
+    fn for_camera(cam: &Camera) -> Self {
+        Self {
+            camera_id: cam.id,
+            orig_name: cam.name.clone(),
+            name_buf: cam.display_name().to_string(),
+            sync_nvr: false,
+            sync_osd: true,
+        }
+    }
+}
+
 pub struct HikViewApp {
     controller: AppController,
     live: LiveManager,
@@ -110,7 +130,7 @@ pub struct HikViewApp {
     tree_filter: String,
     nvr_form: Option<NvrFormState>,
     manual_form: Option<ManualCamFormState>,
-    alias_form: Option<(Uuid, String, String)>,
+    alias_form: Option<RenameFormState>,
     settings_form: Option<(Option<Uuid>, usize, RtspTransport)>,
     view_draft: Option<ViewDraft>,
     selected_slot: Option<u8>,
@@ -786,11 +806,8 @@ impl HikViewApp {
                                             if colored_small_button(ui, &t.btn_alias, STATUS_WARN)
                                                 .clicked()
                                             {
-                                                self.alias_form = Some((
-                                                    cam.id,
-                                                    cam.name.clone(),
-                                                    cam.alias.clone().unwrap_or_default(),
-                                                ));
+                                                self.alias_form =
+                                                    Some(RenameFormState::for_camera(cam));
                                             }
                                             if !in_editor
                                                 && colored_small_button(ui, &t.btn_play, STATUS_OK)
@@ -2010,11 +2027,8 @@ impl HikViewApp {
                                         status_pill(ui, st_label, st_color);
                                         ui.horizontal(|ui| {
                                             if ui.small_button(&t.btn_alias).clicked() {
-                                                self.alias_form = Some((
-                                                    cam.id,
-                                                    cam.name.clone(),
-                                                    cam.alias.clone().unwrap_or_default(),
-                                                ));
+                                                self.alias_form =
+                                                    Some(RenameFormState::for_camera(cam));
                                             }
                                             if ui.small_button(&t.btn_play).clicked() {
                                                 let devs =
@@ -2107,22 +2121,39 @@ impl HikViewApp {
     }
 
     fn render_alias_dialog(&mut self, ctx: &egui::Context) {
-        let Some((cam_id, orig_name, mut alias_buf)) = self.alias_form.take() else {
+        let Some(mut form) = self.alias_form.take() else {
             return;
         };
         let t = self.t();
         let mut keep_open = true;
 
-        egui::Window::new(format!("{} ({orig_name})", t.dlg_alias_prefix))
+        egui::Window::new(format!("{} ({})", t.dlg_alias_prefix, form.orig_name))
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label(&t.label_alias_hint);
-                ui.text_edit_singleline(&mut alias_buf);
+                ui.text_edit_singleline(&mut form.name_buf);
+                ui.add_space(4.0);
+                ui.checkbox(&mut form.sync_nvr, &t.chk_rename_sync_nvr);
+                ui.add_enabled_ui(form.sync_nvr, |ui| {
+                    ui.indent("rename_osd_indent", |ui| {
+                        ui.checkbox(&mut form.sync_osd, &t.chk_rename_sync_osd);
+                    });
+                });
+                ui.add_space(4.0);
+                let can_save = !form.sync_nvr || !form.name_buf.trim().is_empty();
                 ui.horizontal(|ui| {
-                    if primary_button(ui, &t.btn_save).clicked() {
-                        let next = (!alias_buf.trim().is_empty()).then_some(alias_buf.clone());
-                        self.controller.set_camera_alias(cam_id, next, ctx);
+                    if ui
+                        .add_enabled(can_save, egui::Button::new(&t.btn_save))
+                        .clicked()
+                    {
+                        self.controller.rename_camera(
+                            form.camera_id,
+                            form.name_buf.clone(),
+                            form.sync_nvr,
+                            form.sync_osd,
+                            ctx,
+                        );
                         keep_open = false;
                     }
                     if ui.button(&t.btn_cancel).clicked() {
@@ -2132,7 +2163,7 @@ impl HikViewApp {
             });
 
         if keep_open {
-            self.alias_form = Some((cam_id, orig_name, alias_buf));
+            self.alias_form = Some(form);
         }
     }
 

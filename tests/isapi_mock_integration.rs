@@ -1,8 +1,11 @@
 //! Integration tests for `IsapiClient` against a local loopback mock HTTP Digest server.
 
+use std::sync::{Arc, Mutex};
+
 use chrono::{TimeZone, Utc};
 use hikview::providers::isapi::{
-    IsapiClient, IsapiEndpoint, IsapiScheme, ProviderError, RecordingSearchRequest,
+    EndpointUpdateStatus, IsapiClient, IsapiEndpoint, IsapiScheme, ProviderError,
+    RecordingSearchRequest,
 };
 use secrecy::SecretString;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -134,5 +137,166 @@ async fn isapi_client_returns_auth_error_on_401_failure() {
 
     let err = client.get_device_info().await.expect_err("must fail auth");
     assert!(matches!(err, ProviderError::Auth));
+    handle.abort();
+}
+
+async fn spawn_mock_rename_server() -> (
+    u16,
+    Arc<Mutex<Vec<(String, String, String)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let recorded_clone = Arc::clone(&recorded);
+
+    let handle = tokio::spawn(async move {
+        for _ in 0..32 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = Arc::clone(&recorded_clone);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+
+                let has_auth = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("authorization: digest "));
+                if !has_auth {
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest qop=\"auth\", realm=\"HikTest\", nonce=\"abc123\", stale=\"FALSE\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let req_body = req
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_string())
+                    .unwrap_or_default();
+
+                if method == "PUT" {
+                    rec.lock().expect("lock").push((
+                        method.clone(),
+                        path.clone(),
+                        req_body.clone(),
+                    ));
+                }
+
+                let (status_line, body) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/ISAPI/ContentMgmt/InputProxy/channels/1") => (
+                        "HTTP/1.1 200 OK",
+                        r#"<InputProxyChannel><id>1</id><name>Camera 01</name></InputProxyChannel>"#,
+                    ),
+                    ("GET", "/ISAPI/ContentMgmt/InputProxy/channels/1/video") => (
+                        "HTTP/1.1 200 OK",
+                        r#"<InputProxyChannelVideo><id>1</id><name>IPC Camera</name></InputProxyChannelVideo>"#,
+                    ),
+                    ("GET", "/ISAPI/ContentMgmt/InputProxy/channels/1/video/overlays") => (
+                        "HTTP/1.1 200 OK",
+                        r#"<VideoOverlay><channelNameOverlay><enabled>true</enabled><positionX>576</positionX></channelNameOverlay></VideoOverlay>"#,
+                    ),
+                    ("PUT", "/ISAPI/ContentMgmt/InputProxy/channels/1")
+                    | ("PUT", "/ISAPI/ContentMgmt/InputProxy/channels/1/video") => (
+                        "HTTP/1.1 200 OK",
+                        r#"<ResponseStatus><statusCode>1</statusCode><statusString>OK</statusString></ResponseStatus>"#,
+                    ),
+                    // Channel 2 simulates a DVR/IPC without InputProxy, falling back to System/Video/inputs.
+                    ("GET", "/ISAPI/ContentMgmt/InputProxy/channels/2")
+                    | ("GET", "/ISAPI/ContentMgmt/InputProxy/channels/2/video") => {
+                        ("HTTP/1.1 404 Not Found", "")
+                    }
+                    (
+                        "GET",
+                        "/ISAPI/System/Video/inputs/channels/2/overlays/channelNameOverlay",
+                    ) => (
+                        "HTTP/1.1 200 OK",
+                        r#"<channelNameOverlay><enabled>false</enabled><channelName>IPC Camera</channelName></channelNameOverlay>"#,
+                    ),
+                    (
+                        "PUT",
+                        "/ISAPI/System/Video/inputs/channels/2/overlays/channelNameOverlay",
+                    ) => (
+                        "HTTP/1.1 200 OK",
+                        r#"<ResponseStatus><statusCode>1</statusCode><statusString>OK</statusString></ResponseStatus>"#,
+                    ),
+                    _ => ("HTTP/1.1 404 Not Found", ""),
+                };
+
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    (port, recorded, handle)
+}
+
+#[tokio::test]
+async fn isapi_client_renames_camera_and_skips_redundant_osd_put() {
+    let (port, recorded, handle) = spawn_mock_rename_server().await;
+    let endpoint = IsapiEndpoint::new(IsapiScheme::Http, "127.0.0.1", port).expect("endpoint");
+    let client = IsapiClient::new(endpoint, "admin", SecretString::from("pass".to_string()))
+        .expect("client");
+
+    let report = client
+        .rename_camera("1", "CN01 - Cong chinh", true)
+        .await
+        .expect("rename channel 1");
+    assert_eq!(report.input_proxy_channel, EndpointUpdateStatus::Updated);
+    assert_eq!(report.input_proxy_video, EndpointUpdateStatus::Updated);
+    assert_eq!(report.osd_overlay, EndpointUpdateStatus::Unchanged);
+
+    {
+        let puts = recorded.lock().expect("lock");
+        assert_eq!(puts.len(), 2, "must not send redundant PUT to overlays");
+        assert_eq!(puts[0].1, "/ISAPI/ContentMgmt/InputProxy/channels/1");
+        assert!(puts[0].2.contains("<name>CN01 - Cong chinh</name>"));
+        assert_eq!(puts[1].1, "/ISAPI/ContentMgmt/InputProxy/channels/1/video");
+        assert!(puts[1].2.contains("<name>CN01 - Cong chinh</name>"));
+    }
+
+    // Channel 2 falls back to direct /System/Video/inputs/channels/2/overlays/channelNameOverlay
+    let report2 = client
+        .rename_camera("2", "CN02 - San sau", true)
+        .await
+        .expect("rename channel 2");
+    assert_eq!(
+        report2.input_proxy_channel,
+        EndpointUpdateStatus::Unsupported
+    );
+    assert_eq!(report2.input_proxy_video, EndpointUpdateStatus::Unsupported);
+    assert_eq!(report2.osd_overlay, EndpointUpdateStatus::Updated);
+
+    {
+        let puts = recorded.lock().expect("lock");
+        assert_eq!(puts.len(), 3);
+        assert_eq!(
+            puts[2].1,
+            "/ISAPI/System/Video/inputs/channels/2/overlays/channelNameOverlay"
+        );
+        assert!(puts[2].2.contains("<enabled>true</enabled>"));
+        assert!(
+            puts[2]
+                .2
+                .contains("<channelName>CN02 - San sau</channelName>")
+        );
+    }
+
     handle.abort();
 }

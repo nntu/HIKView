@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use eframe::egui;
 use hikview::app::{AppController, resolve_data_dir};
-use hikview::core::config_ini::load_logging_ini;
+use hikview::core::config_ini::{DailyLogFile, load_logging_ini, resolve_daily_log_target};
 use hikview::media::mpv::MpvLibrary;
 use hikview::ui::HikViewApp;
 use tracing_subscriber::EnvFilter;
@@ -15,7 +15,7 @@ use tracing_subscriber::fmt::writer::MakeWriter;
 
 struct DualWriter {
     console: Option<Mutex<std::fs::File>>,
-    file: Option<Mutex<std::fs::File>>,
+    file: Option<Mutex<DailyLogFile>>,
 }
 
 impl<'a> MakeWriter<'a> for DualWriter {
@@ -31,7 +31,7 @@ impl<'a> MakeWriter<'a> for DualWriter {
 
 struct DualWriterGuard<'a> {
     console: Option<&'a Mutex<std::fs::File>>,
-    file: Option<&'a Mutex<std::fs::File>>,
+    file: Option<&'a Mutex<DailyLogFile>>,
 }
 
 impl Write for DualWriterGuard<'_> {
@@ -113,22 +113,26 @@ fn init_logging() -> (Option<PathBuf>, bool) {
         EnvFilter::try_new(level_str).unwrap_or_else(|_| EnvFilter::new("hikview=info,warn"))
     });
 
-    let log_file = ini_cfg.file.and_then(|rel| {
-        let path = PathBuf::from(&rel);
-        let resolved = if path.is_absolute() {
-            path
-        } else if let Some(base) = ini_path.as_ref().and_then(|p| p.parent()) {
-            base.join(path)
-        } else {
-            path
-        };
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(resolved)
-            .ok()
-            .map(Mutex::new)
-    });
+    let base_dir = ini_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(PathBuf::from))
+        })
+        .unwrap_or_else(|| data_dir.clone());
+
+    let (log_dir, log_stem, log_ext) = resolve_daily_log_target(&base_dir, ini_cfg.file.as_deref());
+    let retention_days = ini_cfg.retention_days.unwrap_or(14);
+    let log_file = Some(Mutex::new(DailyLogFile::new(
+        log_dir,
+        log_stem,
+        log_ext,
+        retention_days,
+    )));
 
     let writer = DualWriter {
         console,

@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use crate::core::{Camera, CoreError, Device, DeviceReachability, DeviceUpsert, HttpScheme};
 use crate::providers::isapi::{
-    DeviceInfo, DiscoveryReport, IsapiClient, IsapiEndpoint, IsapiScheme, ProviderError,
+    CameraRenameReport, DeviceInfo, DiscoveryReport, IsapiClient, IsapiEndpoint, IsapiScheme,
+    ProviderError,
 };
 use crate::providers::manual::ManualChannelSpec;
 use crate::security::crypto::DataEncryptionKey;
@@ -35,6 +36,12 @@ pub enum DeviceError {
 
     #[error("stale discovery result discarded (device was modified or deleted)")]
     StaleResponse,
+}
+
+#[derive(Debug, Clone)]
+pub struct CameraRenameOutcome {
+    pub isapi_report: Option<CameraRenameReport>,
+    pub local_updated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +178,67 @@ impl DeviceManager {
                 repositories::update_camera_alias(conn, camera_id, alias.as_deref())
             })
             .await?)
+    }
+
+    /// Renames a camera locally in SQLite and optionally syncs the new name to the NVR
+    /// channel, video input, and OSD overlay via ISAPI.
+    pub async fn rename_camera(
+        &self,
+        camera_id: Uuid,
+        new_name: &str,
+        sync_nvr: bool,
+        sync_osd: bool,
+    ) -> Result<CameraRenameOutcome, DeviceError> {
+        let clean = new_name.trim().to_string();
+        if !sync_nvr {
+            let alias_opt = (!clean.is_empty()).then_some(clean);
+            self.set_camera_alias(camera_id, alias_opt).await?;
+            return Ok(CameraRenameOutcome {
+                isapi_report: None,
+                local_updated: true,
+            });
+        }
+
+        if clean.is_empty() {
+            return Err(ProviderError::InvalidEndpoint(
+                "camera name must not be empty when syncing to NVR".to_string(),
+            )
+            .into());
+        }
+
+        let dek = self.dek.clone();
+        let (camera, device, password) = self
+            .db
+            .execute(move |conn| {
+                let cam = repositories::get_camera(conn, camera_id)?
+                    .ok_or(StorageError::NotFound("camera"))?;
+                let dev = repositories::get_device(conn, cam.device_id)?
+                    .ok_or(StorageError::NotFound("device"))?;
+                let pw = repositories::get_device_password(conn, dev.id, &dek)?;
+                Ok((cam, dev, pw))
+            })
+            .await?;
+
+        let isapi_scheme = match device.http_scheme {
+            HttpScheme::Http => IsapiScheme::Http,
+            HttpScheme::Https => IsapiScheme::Https,
+        };
+        let endpoint = IsapiEndpoint::new(isapi_scheme, &device.host, device.http_port)?;
+        let client = IsapiClient::new(endpoint, &device.username, password)?;
+        let report = client
+            .rename_camera(&camera.channel_id, &clean, sync_osd)
+            .await?;
+
+        self.db
+            .execute(move |conn| {
+                repositories::update_camera_name_and_alias(conn, camera_id, Some(&clean), None)
+            })
+            .await?;
+
+        Ok(CameraRenameOutcome {
+            isapi_report: Some(report),
+            local_updated: true,
+        })
     }
 
     /// Tests connection & Digest authentication against an unsaved endpoint configuration.

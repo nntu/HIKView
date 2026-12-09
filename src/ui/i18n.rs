@@ -152,6 +152,8 @@ pub struct Texts {
     pub btn_save: String,
     pub dlg_alias_prefix: String,
     pub label_alias_hint: String,
+    pub chk_rename_sync_nvr: String,
+    pub chk_rename_sync_osd: String,
 
     // Settings & Security
     pub dlg_settings_title: String,

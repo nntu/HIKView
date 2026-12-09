@@ -19,6 +19,7 @@ master.key
 .env.*
 data/
 backups/
+logs/
 *.log
 
 # OS / IDE

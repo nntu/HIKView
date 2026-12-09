@@ -123,6 +123,8 @@
   "btn_save": "Save",
   "dlg_alias_prefix": "Set Camera Alias",
   "label_alias_hint": "Custom alias (leave empty to use discovery name):",
+  "chk_rename_sync_nvr": "Also update channel name on NVR/Device (ISAPI)",
+  "chk_rename_sync_osd": "Also update Camera Name OSD (if supported)",
   "dlg_settings_title": "Settings & Maintenance",
   "label_language": "Language:",
   "btn_reload_langs": "Reload language files",

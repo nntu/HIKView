@@ -454,6 +454,7 @@ impl LiveManager {
                             let codec = session
                                 .core
                                 .get_property_string("video-codec")
+                                .or_else(|| session.core.get_property_string("video-format"))
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| "unknown".to_string());
                             session.first_frame_ms = Some(ms);
@@ -468,6 +469,14 @@ impl LiveManager {
                                 hwdec = %hwdec,
                                 "Live stream first frame rendered"
                             );
+                        } else if session.video_codec == "unknown"
+                            && let Some(codec) = session
+                                .core
+                                .get_property_string("video-codec")
+                                .or_else(|| session.core.get_property_string("video-format"))
+                                .filter(|s| !s.is_empty())
+                        {
+                            session.video_codec = codec;
                         }
                         let win_elapsed = session.window_started_at.elapsed();
                         if win_elapsed >= Duration::from_secs(5) {
