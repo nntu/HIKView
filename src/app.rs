@@ -801,6 +801,55 @@ impl AppController {
         });
     }
 
+    /// Silently syncs camera names & availability from all enabled NVRs in the background
+    /// after startup or unlock so multiple HikView machines stay consistent with the NVR.
+    pub fn sync_all_devices_background(&self, ctx: &egui::Context) {
+        if self.is_locked {
+            return;
+        }
+        let Some(mgr) = self.manager.clone() else {
+            return;
+        };
+        let device_ids: Vec<Uuid> = self
+            .tree
+            .iter()
+            .filter(|g| g.device.enabled)
+            .map(|g| g.device.id)
+            .collect();
+        if device_ids.is_empty() {
+            return;
+        }
+
+        let reach = self.reachability.clone();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+
+        self.runtime.spawn(async move {
+            let mut any_updated = false;
+            for device_id in device_ids {
+                match mgr.discover_device(device_id).await {
+                    Ok(_report) => {
+                        let _ = tx.send(AppEvent::ConnectionTested {
+                            device_id: Some(device_id),
+                            reachability: DeviceReachability::Reachable,
+                            message: String::new(),
+                        });
+                        any_updated = true;
+                    }
+                    Err(err) => {
+                        tracing::debug!(%device_id, error = %err, "background NVR sync skipped");
+                    }
+                }
+            }
+            if any_updated {
+                if let Ok(tree) = mgr.load_offline_tree(&reach).await {
+                    let _ = tx.send(AppEvent::TreeLoaded(tree));
+                }
+                ctx.request_repaint();
+            }
+        });
+    }
+
     pub fn assign_live_slot_camera(&mut self, view_id: Uuid, pos: u8, camera_id: Uuid) -> bool {
         let Some(view) = self.views.iter_mut().find(|v| v.id == view_id) else {
             return false;

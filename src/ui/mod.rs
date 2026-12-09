@@ -22,6 +22,7 @@ use crate::core::{
     AppSettings, Availability, Camera, Device, DeviceReachability, DeviceUpsert, GridLayout,
     HttpScheme, RtspTransport, StreamQuality,
 };
+use crate::diagnostics::{ProcessResourceSampler, ProcessResourceStats};
 use crate::live::manager::{LiveManager, SlotStatus};
 use crate::live::reconnect::StreamLifecycleState;
 use crate::playback::manager::{PlaybackManager, PlaybackState};
@@ -114,7 +115,7 @@ impl RenameFormState {
             camera_id: cam.id,
             orig_name: cam.name.clone(),
             name_buf: cam.display_name().to_string(),
-            sync_nvr: false,
+            sync_nvr: true,
             sync_osd: true,
         }
     }
@@ -164,6 +165,9 @@ pub struct HikViewApp {
     show_debug_window: bool,
     gl_info: Option<String>,
     last_debug_log_at: Instant,
+    resource_sampler: ProcessResourceSampler,
+    latest_resources: Option<ProcessResourceStats>,
+    last_resource_ui_at: Instant,
     theme_applied: bool,
 }
 
@@ -213,6 +217,9 @@ impl HikViewApp {
             show_debug_window: false,
             gl_info: None,
             last_debug_log_at: Instant::now(),
+            resource_sampler: ProcessResourceSampler::new(),
+            latest_resources: None,
+            last_resource_ui_at: Instant::now(),
             theme_applied: false,
         }
     }
@@ -1940,6 +1947,19 @@ impl HikViewApp {
                 .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
                     if let Some(dev_id) = form.editing_id {
+                        if let Some(dev) = self.controller.devices_by_id.get(&dev_id) {
+                            let model_txt = dev.model.as_deref().unwrap_or("-");
+                            let fw_txt = dev.firmware.as_deref().unwrap_or("-");
+                            let sn_txt = dev.serial.as_deref().unwrap_or("-");
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Model: {model_txt}   |   Firmware: {fw_txt}   |   S/N: {sn_txt}"
+                                ))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                        }
                         let mut dev_cams: Vec<&Camera> =
                             cameras.values().filter(|c| c.device_id == dev_id).collect();
                         dev_cams.sort_by(|a, b| {
@@ -2684,6 +2704,7 @@ impl eframe::App for HikViewApp {
                 }
                 self.gl_info = Some(info);
             }
+            self.controller.sync_all_devices_background(&ctx);
             self.theme_applied = true;
         }
 
@@ -2843,12 +2864,28 @@ impl eframe::App for HikViewApp {
 }
 
 impl HikViewApp {
-    fn log_debug_snapshot(&self) {
+    fn log_debug_snapshot(&mut self) {
         let snap = self.live.diagnostics_snapshot();
         let metrics = self.live.session_metrics();
         let total_bitrate_kbps: i64 = metrics.iter().map(|m| m.bitrate_kbps).sum();
         let total_mbps = total_bitrate_kbps as f64 / 1000.0;
         let est_mb_per_s = total_bitrate_kbps as f64 / 8000.0;
+        if let Some(res) = self.resource_sampler.sample() {
+            self.latest_resources = Some(res);
+            self.last_resource_ui_at = Instant::now();
+        }
+        let (proc_cpu, sys_cpu, ram_mb, priv_mb, sys_ram) = self
+            .latest_resources
+            .map(|r| {
+                (
+                    r.proc_cpu_pct,
+                    r.sys_cpu_pct,
+                    r.proc_ram_mb,
+                    r.proc_private_mb,
+                    r.sys_ram_used_pct,
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0.0, 0.0, 0));
         tracing::info!(
             active = snap.active_streams,
             playing = snap.playing_streams,
@@ -2858,6 +2895,11 @@ impl HikViewApp {
             total_bitrate_kbps,
             total_mbps = format_args!("{total_mbps:.2}"),
             est_mb_per_s = format_args!("{est_mb_per_s:.2}"),
+            proc_cpu_pct = format_args!("{proc_cpu:.1}"),
+            sys_cpu_pct = format_args!("{sys_cpu:.1}"),
+            ram_mb = format_args!("{ram_mb:.1}"),
+            private_mb = format_args!("{priv_mb:.1}"),
+            sys_ram_pct = sys_ram,
             nvrs = self.controller.tree.len(),
             cameras = self.controller.cameras_by_id.len(),
             views = self.controller.views.len(),
@@ -2882,6 +2924,15 @@ impl HikViewApp {
 
     fn render_debug_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_debug_window;
+        if open
+            && (self.latest_resources.is_none()
+                || self.last_resource_ui_at.elapsed() >= Duration::from_secs(2))
+        {
+            if let Some(res) = self.resource_sampler.sample() {
+                self.latest_resources = Some(res);
+            }
+            self.last_resource_ui_at = Instant::now();
+        }
         let snap = self.live.diagnostics_snapshot();
         let metrics = self.live.session_metrics();
         let total_bitrate_kbps: i64 = metrics.iter().map(|m| m.bitrate_kbps).sum();
@@ -2935,6 +2986,28 @@ impl HikViewApp {
                         &format!("Traffic: {total_bitrate_kbps} kbps ({total_mbps:.2} Mbps)"),
                         ACCENT_BLUE,
                     );
+                    if let Some(res) = self.latest_resources {
+                        status_pill(
+                            ui,
+                            &format!(
+                                "CPU: {:.1}% (Sys {:.1}%)",
+                                res.proc_cpu_pct, res.sys_cpu_pct
+                            ),
+                            if res.proc_cpu_pct >= 25.0 {
+                                STATUS_WARN
+                            } else {
+                                STATUS_OK
+                            },
+                        );
+                        status_pill(
+                            ui,
+                            &format!(
+                                "RAM: {:.0} MB (Priv {:.0} MB | Sys {}%)",
+                                res.proc_ram_mb, res.proc_private_mb, res.sys_ram_used_pct
+                            ),
+                            ACCENT_BLUE,
+                        );
+                    }
                     if colored_small_button(ui, "Log Snapshot Now", ACCENT_BLUE).clicked() {
                         self.log_debug_snapshot();
                     }
@@ -3514,6 +3587,7 @@ impl HikViewApp {
                                 self.unlock_password_input.clear();
                                 self.unlock_error = None;
                                 self.confirm_forgot_master = false;
+                                self.controller.sync_all_devices_background(ctx);
                             }
                             Err(e) => {
                                 self.unlock_error = Some(e);

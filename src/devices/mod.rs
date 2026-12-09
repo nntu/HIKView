@@ -271,14 +271,24 @@ impl DeviceManager {
             })
             .await?;
 
-        Self::test_unsaved_connection(
+        let info = Self::test_unsaved_connection(
             device.http_scheme,
             &device.host,
             device.http_port,
             &device.username,
             password,
         )
-        .await
+        .await?;
+
+        let info_clone = info.clone();
+        let _ = self
+            .db
+            .execute(move |conn| {
+                repositories::update_device_info_only(conn, device_id, &info_clone)
+            })
+            .await;
+
+        Ok(info)
     }
 
     /// Discovers cameras for a saved device with bounded concurrency and stale-response protection.
@@ -309,7 +319,23 @@ impl DeviceManager {
         };
         let endpoint = IsapiEndpoint::new(isapi_scheme, &device.host, device.http_port)?;
         let client = IsapiClient::new(endpoint, &device.username, password)?;
-        let report = client.discover_cameras().await?;
+        let device_info = client.get_device_info().await?;
+
+        if gen_counter.load(Ordering::SeqCst) != start_gen {
+            tracing::warn!(%device_id, "discarding stale ISAPI device info response");
+            return Err(DeviceError::StaleResponse);
+        }
+
+        // Persist recorder model, serial, and firmware immediately even if channel discovery
+        // fails later due to firmware-specific ISAPI restrictions (e.g. HTTP 403/404).
+        let info_for_db = device_info.clone();
+        self.db
+            .execute(move |conn| {
+                repositories::update_device_info_only(conn, device_id, &info_for_db)
+            })
+            .await?;
+
+        let report = client.discover_cameras_with_info(device_info).await?;
 
         if gen_counter.load(Ordering::SeqCst) != start_gen {
             tracing::warn!(%device_id, "discarding stale ISAPI discovery response");

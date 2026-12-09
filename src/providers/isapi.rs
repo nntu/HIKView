@@ -121,10 +121,52 @@ impl IsapiEndpoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub device_name: Option<String>,
+    pub device_type: Option<String>,
     pub model: Option<String>,
     pub serial_number: Option<String>,
     pub firmware_version: Option<String>,
+    pub firmware_released_date: Option<String>,
     pub mac_address: Option<String>,
+}
+
+impl DeviceInfo {
+    /// Combines `device_type` and `model` into a concise recorder label (e.g. `NVR · DS-7608NI`).
+    pub fn formatted_model(&self) -> Option<String> {
+        match (
+            self.device_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            self.model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(dt), Some(m)) if !m.contains(dt) => Some(format!("{dt} · {m}")),
+            (_, Some(m)) => Some(m.to_string()),
+            (Some(dt), None) => Some(dt.to_string()),
+            (None, None) => None,
+        }
+    }
+
+    /// Combines `firmware_version` and `firmware_released_date` when available.
+    pub fn formatted_firmware(&self) -> Option<String> {
+        match (
+            self.firmware_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            self.firmware_released_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(v), Some(d)) => Some(format!("{v} ({d})")),
+            (Some(v), None) => Some(v.to_string()),
+            (None, Some(d)) => Some(d.to_string()),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +252,7 @@ pub enum EndpointUpdateStatus {
     Updated,
     Unchanged,
     Unsupported,
+    PermissionDenied,
     Failed(String),
 }
 
@@ -241,6 +284,7 @@ pub struct IsapiClient {
     username: String,
     password: SecretString,
     http: reqwest::Client,
+    cached_auth: std::sync::Mutex<Option<(DigestChallenge, u32)>>,
 }
 
 impl IsapiClient {
@@ -267,6 +311,7 @@ impl IsapiClient {
             username: username.into(),
             password,
             http,
+            cached_auth: std::sync::Mutex::new(None),
         })
     }
 
@@ -310,8 +355,27 @@ impl IsapiClient {
     /// Runs full ISAPI discovery. Distinguishes auth failure from partial endpoint unavailability.
     pub async fn discover_cameras(&self) -> Result<DiscoveryReport, ProviderError> {
         let device_info = self.get_device_info().await?;
+        self.discover_cameras_with_info(device_info).await
+    }
+
+    /// Runs ISAPI channel/stream discovery using an already-fetched `DeviceInfo`.
+    pub async fn discover_cameras_with_info(
+        &self,
+        device_info: DeviceInfo,
+    ) -> Result<DiscoveryReport, ProviderError> {
         let mut warnings = Vec::new();
         let mut complete = true;
+
+        let model_label = device_info.formatted_model();
+        let fw_label = device_info.formatted_firmware();
+        tracing::info!(
+            host = %self.endpoint.host,
+            device_name = device_info.device_name.as_deref().unwrap_or("-"),
+            model = model_label.as_deref().unwrap_or("-"),
+            firmware = fw_label.as_deref().unwrap_or("-"),
+            serial = device_info.serial_number.as_deref().unwrap_or("-"),
+            "ISAPI device info probed"
+        );
 
         let proxy_channels = match self.get_input_proxy_channels().await {
             Ok(ch) => Some(ch),
@@ -349,6 +413,13 @@ impl IsapiClient {
             }
             Err(err) => {
                 complete = false;
+                tracing::warn!(
+                    host = %self.endpoint.host,
+                    model = model_label.as_deref().unwrap_or("-"),
+                    firmware = fw_label.as_deref().unwrap_or("-"),
+                    error = %err,
+                    "Streaming/channels unavailable on this device/firmware; continuing with InputProxy metadata"
+                );
                 warnings.push(format!("Streaming/channels failed: {err}"));
                 Vec::new()
             }
@@ -520,6 +591,18 @@ impl IsapiClient {
         if !report.any_succeeded() {
             if matches!(
                 report.input_proxy_channel,
+                EndpointUpdateStatus::PermissionDenied
+            ) && matches!(
+                report.input_proxy_video,
+                EndpointUpdateStatus::PermissionDenied | EndpointUpdateStatus::Unsupported
+            ) && matches!(
+                report.osd_overlay,
+                EndpointUpdateStatus::PermissionDenied | EndpointUpdateStatus::Unsupported
+            ) {
+                return Err(ProviderError::Permission);
+            }
+            if matches!(
+                report.input_proxy_channel,
                 EndpointUpdateStatus::Unsupported
             ) && matches!(report.input_proxy_video, EndpointUpdateStatus::Unsupported)
                 && matches!(report.osd_overlay, EndpointUpdateStatus::Unsupported)
@@ -555,7 +638,10 @@ impl IsapiClient {
         let xml = match self.send_digest_request(Method::GET, path, None).await {
             Ok(xml) => xml,
             Err(ProviderError::Auth) => return Err(ProviderError::Auth),
-            Err(ProviderError::Permission) => return Err(ProviderError::Permission),
+            Err(ProviderError::Permission) => {
+                warnings.push(format!("GET {path}: permission denied (HTTP 403)"));
+                return Ok(EndpointUpdateStatus::PermissionDenied);
+            }
             Err(ProviderError::UnsupportedApi(_)) => return Ok(EndpointUpdateStatus::Unsupported),
             Err(err) => {
                 warnings.push(format!("GET {path}: {err}"));
@@ -583,7 +669,10 @@ impl IsapiClient {
                 Ok(EndpointUpdateStatus::Updated)
             }
             Err(ProviderError::Auth) => Err(ProviderError::Auth),
-            Err(ProviderError::Permission) => Err(ProviderError::Permission),
+            Err(ProviderError::Permission) => {
+                warnings.push(format!("PUT {path}: permission denied (HTTP 403)"));
+                Ok(EndpointUpdateStatus::PermissionDenied)
+            }
             Err(ProviderError::UnsupportedApi(_)) => Ok(EndpointUpdateStatus::Unsupported),
             Err(err) => {
                 warnings.push(format!("PUT {path}: {err}"));
@@ -601,7 +690,10 @@ impl IsapiClient {
         let xml = match self.send_digest_request(Method::GET, path, None).await {
             Ok(xml) => xml,
             Err(ProviderError::Auth) => return Err(ProviderError::Auth),
-            Err(ProviderError::Permission) => return Err(ProviderError::Permission),
+            Err(ProviderError::Permission) => {
+                warnings.push(format!("GET {path}: permission denied (HTTP 403)"));
+                return Ok(EndpointUpdateStatus::PermissionDenied);
+            }
             Err(ProviderError::UnsupportedApi(_)) => return Ok(EndpointUpdateStatus::Unsupported),
             Err(err) => {
                 warnings.push(format!("GET {path}: {err}"));
@@ -622,7 +714,10 @@ impl IsapiClient {
                 Ok(EndpointUpdateStatus::Updated)
             }
             Err(ProviderError::Auth) => Err(ProviderError::Auth),
-            Err(ProviderError::Permission) => Err(ProviderError::Permission),
+            Err(ProviderError::Permission) => {
+                warnings.push(format!("PUT {path}: permission denied (HTTP 403)"));
+                Ok(EndpointUpdateStatus::PermissionDenied)
+            }
             Err(ProviderError::UnsupportedApi(_)) => Ok(EndpointUpdateStatus::Unsupported),
             Err(err) => {
                 warnings.push(format!("PUT {path}: {err}"));
@@ -640,7 +735,31 @@ impl IsapiClient {
         let url = format!("{}{}", self.endpoint.base_url(), path);
         tracing::debug!(method = %method, host = %self.endpoint.host, path, "ISAPI request");
 
+        // Reuse cached Digest challenge + increment nc to avoid an extra 401 round-trip
+        // on every subsequent call (especially important for PUT/POST payloads).
+        let cached = {
+            let mut guard = self
+                .cached_auth
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((ref challenge, ref mut nc)) = *guard {
+                let current_nc = *nc;
+                *nc = nc.saturating_add(1);
+                Some((challenge.clone(), current_nc))
+            } else {
+                None
+            }
+        };
+
         let mut initial_req = self.http.request(method.clone(), &url);
+        let used_cached = if let Some((ref challenge, nc)) = cached {
+            let auth_value =
+                challenge.authorize(method.as_str(), path, &self.username, &self.password, nc);
+            initial_req = initial_req.header(AUTHORIZATION, auth_value);
+            true
+        } else {
+            false
+        };
         if let Some(ref payload) = body {
             initial_req = initial_req
                 .header(CONTENT_TYPE, "application/xml; charset=utf-8")
@@ -654,11 +773,39 @@ impl IsapiClient {
                 .headers()
                 .get(WWW_AUTHENTICATE)
                 .and_then(|v| v.to_str().ok())
-                .ok_or(ProviderError::Auth)?;
+                .ok_or_else(|| {
+                    if let Ok(mut g) = self.cached_auth.lock() {
+                        *g = None;
+                    }
+                    ProviderError::Auth
+                })?;
 
-            let challenge = DigestChallenge::parse(auth_header).map_err(|_| ProviderError::Auth)?;
+            let challenge = DigestChallenge::parse(auth_header).map_err(|_| {
+                if let Ok(mut g) = self.cached_auth.lock() {
+                    *g = None;
+                }
+                ProviderError::Auth
+            })?;
+
+            // If we already tried a cached nonce and the server did NOT mark it stale,
+            // only retry when the server issued a fresh nonce.
+            if used_cached
+                && !challenge.stale
+                && cached
+                    .as_ref()
+                    .is_some_and(|(old, _)| old.nonce == challenge.nonce)
+            {
+                if let Ok(mut g) = self.cached_auth.lock() {
+                    *g = None;
+                }
+                return Err(ProviderError::Auth);
+            }
+
             let auth_value =
                 challenge.authorize(method.as_str(), path, &self.username, &self.password, 1);
+            if let Ok(mut guard) = self.cached_auth.lock() {
+                *guard = Some((challenge, 2));
+            }
 
             let mut authed_req = self
                 .http
@@ -1052,9 +1199,11 @@ pub fn parse_device_info_xml(xml: &str) -> Result<DeviceInfo, ProviderError> {
 
     let mut info = DeviceInfo {
         device_name: None,
+        device_type: None,
         model: None,
         serial_number: None,
         firmware_version: None,
+        firmware_released_date: None,
         mac_address: None,
     };
     let mut current_tag = String::new();
@@ -1062,7 +1211,7 @@ pub fn parse_device_info_xml(xml: &str) -> Result<DeviceInfo, ProviderError> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                current_tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                current_tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
             }
             Ok(Event::Text(e)) => {
                 let text = e
@@ -1075,9 +1224,11 @@ pub fn parse_device_info_xml(xml: &str) -> Result<DeviceInfo, ProviderError> {
                 }
                 match current_tag.as_str() {
                     "deviceName" => info.device_name = Some(text),
+                    "deviceType" => info.device_type = Some(text),
                     "model" => info.model = Some(text),
                     "serialNumber" => info.serial_number = Some(text),
                     "firmwareVersion" => info.firmware_version = Some(text),
+                    "firmwareReleasedDate" => info.firmware_released_date = Some(text),
                     "macAddress" => info.mac_address = Some(text),
                     _ => {}
                 }
@@ -1107,7 +1258,7 @@ pub fn parse_input_proxy_channels_xml(xml: &str) -> Result<Vec<InputProxyChannel
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if tag == "InputProxyChannel" {
                     current = Some(InputProxyChannel {
                         id: String::new(),
@@ -1141,7 +1292,7 @@ pub fn parse_input_proxy_channels_xml(xml: &str) -> Result<Vec<InputProxyChannel
                 }
             }
             Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if tag == "InputProxyChannel"
                     && let Some(mut ch) = current.take()
                     && !ch.id.is_empty()
@@ -1177,7 +1328,7 @@ pub fn parse_input_proxy_status_xml(xml: &str) -> Result<Vec<InputProxyStatus>, 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if tag == "InputProxyChannelStatus" {
                     current = Some(InputProxyStatus {
                         id: String::new(),
@@ -1203,7 +1354,7 @@ pub fn parse_input_proxy_status_xml(xml: &str) -> Result<Vec<InputProxyStatus>, 
                 }
             }
             Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if tag == "InputProxyChannelStatus"
                     && let Some(st) = current.take()
                     && !st.id.is_empty()
@@ -1236,7 +1387,7 @@ pub fn parse_streaming_channels_xml(xml: &str) -> Result<Vec<StreamingChannel>, 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if tag == "StreamingChannel" {
                     current = Some(StreamingChannel {
                         id: String::new(),
@@ -1274,7 +1425,7 @@ pub fn parse_streaming_channels_xml(xml: &str) -> Result<Vec<StreamingChannel>, 
                 }
             }
             Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if tag == "StreamingChannel"
                     && let Some(ch) = current.take()
                     && !ch.id.is_empty()
@@ -1326,7 +1477,7 @@ fn parse_cm_search_result_xml(
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if tag == "searchMatchItem" {
                     in_item = true;
                     track_id.clear();
@@ -1362,7 +1513,7 @@ fn parse_cm_search_result_xml(
                 }
             }
             Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if tag == "searchMatchItem" && in_item {
                     in_item = false;
                     if !start_raw.is_empty() && !end_raw.is_empty() {

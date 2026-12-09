@@ -231,6 +231,27 @@ async fn spawn_mock_rename_server() -> (
                         "HTTP/1.1 200 OK",
                         r#"<ResponseStatus><statusCode>1</statusCode><statusString>OK</statusString></ResponseStatus>"#,
                     ),
+                    // Channel 3 simulates NVR where InputProxy/channels/3 succeeds, /video returns 403,
+                    // and /video/overlays succeeds.
+                    ("GET", "/ISAPI/ContentMgmt/InputProxy/channels/3") => (
+                        "HTTP/1.1 200 OK",
+                        r#"<InputProxyChannel><id>3</id><name>Camera 03</name></InputProxyChannel>"#,
+                    ),
+                    ("PUT", "/ISAPI/ContentMgmt/InputProxy/channels/3") => (
+                        "HTTP/1.1 200 OK",
+                        r#"<ResponseStatus><statusCode>1</statusCode><statusString>OK</statusString></ResponseStatus>"#,
+                    ),
+                    ("GET", "/ISAPI/ContentMgmt/InputProxy/channels/3/video") => {
+                        ("HTTP/1.1 403 Forbidden", "")
+                    }
+                    ("GET", "/ISAPI/ContentMgmt/InputProxy/channels/3/video/overlays") => (
+                        "HTTP/1.1 200 OK",
+                        r#"<VideoOverlay><channelNameOverlay><enabled>true</enabled><channelName>Camera 03</channelName></channelNameOverlay></VideoOverlay>"#,
+                    ),
+                    ("PUT", "/ISAPI/ContentMgmt/InputProxy/channels/3/video/overlays") => (
+                        "HTTP/1.1 200 OK",
+                        r#"<ResponseStatus><statusCode>1</statusCode><statusString>OK</statusString></ResponseStatus>"#,
+                    ),
                     _ => ("HTTP/1.1 404 Not Found", ""),
                 };
 
@@ -297,6 +318,18 @@ async fn isapi_client_renames_camera_and_skips_redundant_osd_put() {
                 .contains("<channelName>CN02 - San sau</channelName>")
         );
     }
+
+    // Channel 3: /video returns 403 Forbidden, must NOT abort channel or OSD update
+    let report3 = client
+        .rename_camera("3", "CN03 - Kho hang", true)
+        .await
+        .expect("rename channel 3 with partial 403");
+    assert_eq!(report3.input_proxy_channel, EndpointUpdateStatus::Updated);
+    assert_eq!(
+        report3.input_proxy_video,
+        EndpointUpdateStatus::PermissionDenied
+    );
+    assert_eq!(report3.osd_overlay, EndpointUpdateStatus::Updated);
 
     handle.abort();
 }

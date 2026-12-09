@@ -325,6 +325,32 @@ pub fn get_device_password(
     Ok(decrypt_device_password(dek, device_id, &enc)?)
 }
 
+pub fn update_device_info_only(
+    conn: &Connection,
+    device_id: Uuid,
+    info: &DeviceInfo,
+) -> Result<(), StorageError> {
+    let now = now_rfc3339();
+    let model = info.formatted_model();
+    let firmware = info.formatted_firmware();
+    conn.execute(
+        "UPDATE devices SET
+            model = COALESCE(?2, model),
+            serial = COALESCE(?3, serial),
+            firmware = COALESCE(?4, firmware),
+            updated_at = ?5
+         WHERE id = ?1",
+        params![
+            device_id.to_string(),
+            model,
+            info.serial_number,
+            firmware,
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn update_device_sync_metadata(
     conn: &Connection,
     device_id: Uuid,
@@ -332,6 +358,8 @@ pub fn update_device_sync_metadata(
     channel_count: usize,
 ) -> Result<(), StorageError> {
     let now = now_rfc3339();
+    let model = info.formatted_model();
+    let firmware = info.formatted_firmware();
     conn.execute(
         "UPDATE devices SET
             model = COALESCE(?2, model),
@@ -343,9 +371,9 @@ pub fn update_device_sync_metadata(
          WHERE id = ?1",
         params![
             device_id.to_string(),
-            info.model,
+            model,
             info.serial_number,
-            info.firmware_version,
+            firmware,
             channel_count as i64,
             now,
         ],

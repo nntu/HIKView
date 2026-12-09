@@ -303,8 +303,15 @@ try {
         Invoke-Cargo (@("test") + $lockedArgs + $targetArgs)
     }
 
-    Write-Step "Building all targets ($profileName)"
-    Invoke-Cargo (@("build", "--all-targets") + $profileArgs + $lockedArgs + $targetArgs)
+    $buildExamples = (-not $Release) -or (-not [string]::IsNullOrWhiteSpace($RunExample))
+    if ($buildExamples) {
+        Write-Step "Building all targets ($profileName)"
+        Invoke-Cargo (@("build", "--all-targets") + $profileArgs + $lockedArgs + $targetArgs)
+    }
+    else {
+        Write-Step "Building release binary hikview ($profileName)"
+        Invoke-Cargo (@("build", "--bin", "hikview") + $profileArgs + $lockedArgs + $targetArgs)
+    }
 
     $outDir = if ([string]::IsNullOrWhiteSpace($effectiveTarget)) {
         Join-Path $repoRoot "target\$profileName"
@@ -339,7 +346,7 @@ try {
     }
 
     $configPocIniPath = Join-Path $repoRoot "config_poc.ini"
-    if (Test-Path -LiteralPath $configPocIniPath -PathType Leaf) {
+    if ($buildExamples -and (Test-Path -LiteralPath $configPocIniPath -PathType Leaf)) {
         if (Test-Path -LiteralPath $outDir -PathType Container) {
             Copy-Item -LiteralPath $configPocIniPath -Destination (Join-Path $outDir "config_poc.ini") -Force
         }
@@ -375,8 +382,19 @@ try {
         Copy-Item -LiteralPath $mainExe -Destination (Join-Path $stageDir "hikview.exe") -Force
 
         $pocExe = Join-Path $examplesOutDir "media_poc.exe"
-        if (Test-Path -LiteralPath $pocExe -PathType Leaf) {
-            Copy-Item -LiteralPath $pocExe -Destination (Join-Path $stageDir "media_poc.exe") -Force
+        $stagePocExe = Join-Path $stageDir "media_poc.exe"
+        $stagePocIni = Join-Path $stageDir "config_poc.ini"
+        if ($Release) {
+            # Release packages must not ship example/POC binaries or POC configs.
+            if (Test-Path -LiteralPath $stagePocExe -PathType Leaf) {
+                Remove-Item -LiteralPath $stagePocExe -Force
+            }
+            if (Test-Path -LiteralPath $stagePocIni -PathType Leaf) {
+                Remove-Item -LiteralPath $stagePocIni -Force
+            }
+        }
+        elseif (Test-Path -LiteralPath $pocExe -PathType Leaf) {
+            Copy-Item -LiteralPath $pocExe -Destination $stagePocExe -Force
         }
 
         if ($null -ne $mpvDll) {
@@ -399,7 +417,7 @@ try {
             Copy-Item -LiteralPath $configIniPath -Destination (Join-Path $stageDir "config.ini") -Force
         }
 
-        if (Test-Path -LiteralPath $configPocIniPath -PathType Leaf) {
+        if ((-not $Release) -and (Test-Path -LiteralPath $configPocIniPath -PathType Leaf)) {
             Copy-Item -LiteralPath $configPocIniPath -Destination (Join-Path $stageDir "config_poc.ini") -Force
         }
 
@@ -431,7 +449,7 @@ try {
         $outMainExe = Join-Path $outDir "hikview.exe"
         if (Test-Path -LiteralPath $outMainExe -PathType Leaf) { $filesToSign.Add($outMainExe) }
         $outPocExe = Join-Path $examplesOutDir "media_poc.exe"
-        if (Test-Path -LiteralPath $outPocExe -PathType Leaf) { $filesToSign.Add($outPocExe) }
+        if ($buildExamples -and (Test-Path -LiteralPath $outPocExe -PathType Leaf)) { $filesToSign.Add($outPocExe) }
 
         $cerOut = ""
         if ($Package) {
