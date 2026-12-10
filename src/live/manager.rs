@@ -1,6 +1,6 @@
 //! Live View session manager binding `StreamKey` diff, `libmpv` cores, and `GlVideoTile`s.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,8 +15,60 @@ use crate::core::{
 use crate::diagnostics::DiagnosticsSnapshot;
 use crate::live::reconnect::{StreamHealthTracker, StreamLifecycleState};
 use crate::live::registry::{StreamKey, reconcile_desired_streams};
-use crate::media::mpv::{MpvCore, MpvEndFileEvent, MpvLibrary, MpvRenderContext};
+use crate::media::mpv::{MpvCore, MpvEndFileEvent, MpvLibrary, MpvRenderContext, RepaintPacer};
 use crate::media::renderer::GlVideoTile;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTuningProfile {
+    pub cpu_cores: usize,
+    pub decoder_threads_per_stream: usize,
+    pub max_opens_per_tick: usize,
+    pub repaint_interval_ms: u64,
+}
+
+impl CpuTuningProfile {
+    /// Auto-tunes decoder threads, staggered stream open batch size, and UI repaint pacing
+    /// based on logical CPU cores and active stream count.
+    pub fn detect(stream_count: usize) -> Self {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        Self::for_cores(cores, stream_count)
+    }
+
+    pub fn for_cores(cores: usize, stream_count: usize) -> Self {
+        let cores = cores.max(1);
+        let streams = stream_count.max(1);
+        let decoder_threads_per_stream = if streams >= 9 {
+            1
+        } else if streams >= 5 {
+            (cores / streams).clamp(1, 2)
+        } else {
+            (cores / streams).clamp(1, 4)
+        };
+        let max_opens_per_tick = (cores / 4).clamp(2, 4);
+        let repaint_interval_ms = if streams >= 9 {
+            if cores <= 4 { 40 } else { 33 }
+        } else {
+            16
+        };
+        Self {
+            cpu_cores: cores,
+            decoder_threads_per_stream,
+            max_opens_per_tick,
+            repaint_interval_ms,
+        }
+    }
+}
+
+struct PendingStreamOpen {
+    key: StreamKey,
+    owners: BTreeSet<u8>,
+    raw_url: String,
+    redacted_url: String,
+    rtsp_transport: RtspTransport,
+    decoder_threads: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlotStatus {
@@ -64,12 +116,17 @@ struct LiveSession {
     video_codec: String,
     video_res: String,
     hwdec_current: String,
+    cached_w: i64,
+    cached_h: i64,
 }
 
 pub struct LiveManager {
     mpv_lib: Option<Arc<MpvLibrary>>,
     lib_error: Option<String>,
     sessions: HashMap<StreamKey, LiveSession>,
+    pending_opens: VecDeque<PendingStreamOpen>,
+    last_open_batch_at: Instant,
+    pacer: Arc<RepaintPacer>,
     retry_attempts: HashMap<StreamKey, u32>,
     slot_statuses: HashMap<u8, SlotStatus>,
     started_at: Instant,
@@ -91,6 +148,9 @@ impl LiveManager {
             mpv_lib,
             lib_error,
             sessions: HashMap::new(),
+            pending_opens: VecDeque::new(),
+            last_open_batch_at: Instant::now() - Duration::from_secs(1),
+            pacer: Arc::new(RepaintPacer::new(33)),
             retry_attempts: HashMap::new(),
             slot_statuses: HashMap::new(),
             started_at: Instant::now(),
@@ -257,10 +317,12 @@ impl LiveManager {
         for stop_key in plan.to_stop {
             self.retry_attempts.remove(&stop_key);
             if let Some(session) = self.sessions.remove(&stop_key) {
-                let _ = session.core.stop();
+                Self::teardown_session_async(session);
             }
         }
+        self.pending_opens.clear();
 
+        let keep_count = plan.to_keep.len();
         for (keep_key, owners) in plan.to_keep {
             for pos in &owners {
                 self.slot_statuses
@@ -278,7 +340,7 @@ impl LiveManager {
             }
         }
 
-        let Some(lib) = self.mpv_lib.clone() else {
+        if self.mpv_lib.is_none() {
             let err_msg = self
                 .lib_error
                 .clone()
@@ -290,7 +352,21 @@ impl LiveManager {
                 }
             }
             return;
-        };
+        }
+
+        let total_target_streams = keep_count + plan.to_open.len();
+        let tuning = CpuTuningProfile::detect(total_target_streams);
+        self.pacer.set_interval_ms(tuning.repaint_interval_ms);
+        if !plan.to_open.is_empty() {
+            tracing::info!(
+                cpu_cores = tuning.cpu_cores,
+                decoder_threads = tuning.decoder_threads_per_stream,
+                batch_size = tuning.max_opens_per_tick,
+                repaint_ms = tuning.repaint_interval_ms,
+                streams = total_target_streams,
+                "Live View CPU auto-tuning applied"
+            );
+        }
 
         for (open_key, owners) in plan.to_open {
             let Some((raw_url, redacted)) = resolved_urls.get(&open_key) else {
@@ -300,23 +376,60 @@ impl LiveManager {
                 self.slot_statuses
                     .insert(*pos, SlotStatus::Active(open_key.clone()));
             }
-            let prev_attempt = self.retry_attempts.get(&open_key).copied().unwrap_or(0);
+            self.pending_opens.push_back(PendingStreamOpen {
+                key: open_key,
+                owners,
+                raw_url: raw_url.clone(),
+                redacted_url: redacted.clone(),
+                rtsp_transport,
+                decoder_threads: tuning.decoder_threads_per_stream,
+            });
+        }
+
+        self.open_pending_batch(ctx, frame, tuning.max_opens_per_tick);
+    }
+
+    fn open_pending_batch(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+        max_batch: usize,
+    ) {
+        if self.pending_opens.is_empty() {
+            return;
+        }
+        let Some(lib) = self.mpv_lib.clone() else {
+            self.pending_opens.clear();
+            return;
+        };
+
+        let count = max_batch.max(1).min(self.pending_opens.len());
+        for _ in 0..count {
+            let Some(pending) = self.pending_opens.pop_front() else {
+                break;
+            };
+            if self.sessions.contains_key(&pending.key) {
+                continue;
+            }
+            let prev_attempt = self.retry_attempts.get(&pending.key).copied().unwrap_or(0);
             match Self::open_session(
                 ctx,
                 frame,
                 lib.clone(),
-                raw_url,
-                redacted.clone(),
-                owners.clone(),
-                rtsp_transport,
+                &pending.raw_url,
+                pending.redacted_url,
+                pending.owners.clone(),
+                pending.rtsp_transport,
+                pending.decoder_threads,
+                Arc::clone(&self.pacer),
                 prev_attempt,
             ) {
                 Ok(session) => {
-                    self.sessions.insert(open_key, session);
+                    self.sessions.insert(pending.key, session);
                 }
                 Err(err) => {
-                    tracing::warn!(url = %redacted, error = %err, "failed to initialize Live stream session");
-                    for pos in owners {
+                    tracing::warn!(error = %err, "failed to initialize Live stream session");
+                    for pos in pending.owners {
                         self.slot_statuses.insert(
                             pos,
                             SlotStatus::MediaLibraryMissing(format!("Stream init failed: {err}")),
@@ -325,6 +438,28 @@ impl LiveManager {
                 }
             }
         }
+
+        self.last_open_batch_at = Instant::now();
+        if !self.pending_opens.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(25));
+        }
+    }
+
+    fn teardown_session_async(session: LiveSession) {
+        // Drop GL render context and tile first on the active GL thread per libmpv contract,
+        // then terminate `MpvCore` on a background thread so UI never stutters.
+        let LiveSession {
+            render_ctx,
+            core,
+            tile,
+            ..
+        } = session;
+        drop(render_ctx);
+        drop(tile);
+        std::thread::spawn(move || {
+            let _ = core.stop();
+            drop(core);
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -336,12 +471,15 @@ impl LiveManager {
         redacted_url: String,
         owners: BTreeSet<u8>,
         rtsp_transport: RtspTransport,
+        decoder_threads: usize,
+        pacer: Arc<RepaintPacer>,
         initial_attempt: u32,
     ) -> Result<LiveSession, String> {
         let rtsp_tcp = rtsp_transport == RtspTransport::Tcp;
-        let core = MpvCore::new(lib, rtsp_tcp).map_err(|e| e.to_string())?;
-        let render_ctx = MpvRenderContext::new_opengl_for_frame(&core, frame, ctx.clone())
-            .map_err(|e| e.to_string())?;
+        let core = MpvCore::new_live(lib, rtsp_tcp, decoder_threads).map_err(|e| e.to_string())?;
+        let render_ctx =
+            MpvRenderContext::new_opengl_for_frame_paced(&core, frame, ctx.clone(), Some(pacer))
+                .map_err(|e| e.to_string())?;
 
         let tile = GlVideoTile::new(frame, 640, 360).map_err(|e| e.to_string())?;
         let mut health = StreamHealthTracker::new();
@@ -376,6 +514,8 @@ impl LiveManager {
             video_codec: "-".to_string(),
             video_res: "-".to_string(),
             hwdec_current: "pending".to_string(),
+            cached_w: 0,
+            cached_h: 0,
         })
     }
 
@@ -387,6 +527,15 @@ impl LiveManager {
         tile_w: i32,
         tile_h: i32,
     ) -> Vec<StreamKey> {
+        self.pacer.clear_scheduled();
+        if !self.pending_opens.is_empty()
+            && self.last_open_batch_at.elapsed() >= Duration::from_millis(25)
+        {
+            let total_est = self.sessions.len() + self.pending_opens.len();
+            let tuning = CpuTuningProfile::detect(total_est);
+            self.open_pending_batch(ctx, frame, tuning.max_opens_per_tick);
+        }
+
         let now_ms = self.now_ms();
         let now_inst = Instant::now();
         let mut due_reconnect = Vec::new();
@@ -430,25 +579,38 @@ impl LiveManager {
                             .insert(key.clone(), session.health.attempt);
                     }
                 } else {
-                    let vw = session
-                        .core
-                        .get_property_i64("video-params/w")
-                        .or_else(|| session.core.get_property_i64("width"))
-                        .unwrap_or(0);
-                    let vh = session
-                        .core
-                        .get_property_i64("video-params/h")
-                        .or_else(|| session.core.get_property_i64("height"))
-                        .unwrap_or(0);
-                    if vw > 0 && vh > 0 {
-                        let hwdec = session
+                    let win_elapsed = session.window_started_at.elapsed();
+                    let should_refresh_props = session.first_frame_ms.is_none()
+                        || session.cached_w <= 0
+                        || session.cached_h <= 0
+                        || win_elapsed >= Duration::from_secs(5);
+
+                    if should_refresh_props {
+                        session.cached_w = session
                             .core
-                            .get_property_string("hwdec-current")
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "none".to_string());
+                            .get_property_i64("video-params/w")
+                            .or_else(|| session.core.get_property_i64("width"))
+                            .unwrap_or(0);
+                        session.cached_h = session
+                            .core
+                            .get_property_i64("video-params/h")
+                            .or_else(|| session.core.get_property_i64("height"))
+                            .unwrap_or(0);
+                    }
+
+                    let vw = session.cached_w;
+                    let vh = session.cached_h;
+                    if vw > 0 && vh > 0 {
+                        if should_refresh_props {
+                            session.hwdec_current = session
+                                .core
+                                .get_property_string("hwdec-current")
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "none".to_string());
+                        }
+                        let hwdec = session.hwdec_current.clone();
                         session.frames_rendered += 1;
                         session.frames_in_window += 1;
-                        session.hwdec_current = hwdec.clone();
                         if session.first_frame_ms.is_none() {
                             let ms = session.opened_at.elapsed().as_millis() as u64;
                             let codec = session
@@ -478,7 +640,6 @@ impl LiveManager {
                         {
                             session.video_codec = codec;
                         }
-                        let win_elapsed = session.window_started_at.elapsed();
                         if win_elapsed >= Duration::from_secs(5) {
                             session.fps =
                                 session.frames_in_window as f64 / win_elapsed.as_secs_f64();
@@ -524,15 +685,16 @@ impl LiveManager {
 
         for key in &due_reconnect {
             if let Some(old) = self.sessions.remove(key) {
-                let _ = old.core.stop();
+                Self::teardown_session_async(old);
             }
         }
         due_reconnect
     }
 
     pub fn stop_all(&mut self) {
+        self.pending_opens.clear();
         for (_, session) in self.sessions.drain() {
-            let _ = session.core.stop();
+            Self::teardown_session_async(session);
         }
         self.retry_attempts.clear();
         self.slot_statuses.clear();
@@ -541,7 +703,10 @@ impl LiveManager {
 
 impl Drop for LiveManager {
     fn drop(&mut self) {
-        self.stop_all();
+        self.pending_opens.clear();
+        for (_, session) in self.sessions.drain() {
+            let _ = session.core.stop();
+        }
     }
 }
 
@@ -571,4 +736,25 @@ pub fn build_rtsp_url(
         "rtsp://{user}:{pass}@{host_part}:{}/Streaming/channels/{stream_id}",
         device.rtsp_port
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CpuTuningProfile;
+
+    #[test]
+    fn cpu_tuning_profile_scales_threads_and_pacing_by_cores_and_streams() {
+        let grid16_8cores = CpuTuningProfile::for_cores(8, 16);
+        assert_eq!(grid16_8cores.decoder_threads_per_stream, 1);
+        assert_eq!(grid16_8cores.max_opens_per_tick, 2);
+        assert_eq!(grid16_8cores.repaint_interval_ms, 33);
+
+        let grid16_4cores = CpuTuningProfile::for_cores(4, 16);
+        assert_eq!(grid16_4cores.decoder_threads_per_stream, 1);
+        assert_eq!(grid16_4cores.repaint_interval_ms, 40);
+
+        let single_8cores = CpuTuningProfile::for_cores(8, 1);
+        assert_eq!(single_8cores.decoder_threads_per_stream, 4);
+        assert_eq!(single_8cores.repaint_interval_ms, 16);
+    }
 }

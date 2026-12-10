@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -277,14 +278,14 @@ impl Texts {
 #[derive(Debug, Clone)]
 pub struct LanguagePack {
     pub code: String,
-    pub texts: Texts,
+    pub texts: Arc<Texts>,
 }
 
 pub struct LanguageRegistry {
     dir: PathBuf,
     packs: Vec<LanguagePack>,
     by_code: HashMap<String, usize>,
-    fallback: Texts,
+    fallback: Arc<Texts>,
 }
 
 impl LanguageRegistry {
@@ -303,7 +304,7 @@ impl LanguageRegistry {
             dir,
             packs: vec![fallback_vi.clone(), fallback_en],
             by_code: HashMap::new(),
-            fallback: fallback_vi.texts,
+            fallback: Arc::clone(&fallback_vi.texts),
         };
         reg.rebuild_index();
         reg.reload();
@@ -386,18 +387,18 @@ impl LanguageRegistry {
         &self.packs
     }
 
-    pub fn get(&self, code: &str) -> &Texts {
+    pub fn get(&self, code: &str) -> Arc<Texts> {
         let key = code.trim().to_ascii_lowercase();
         if let Some(&idx) = self.by_code.get(&key) {
-            return &self.packs[idx].texts;
+            return Arc::clone(&self.packs[idx].texts);
         }
         if let Some(&idx) = self.by_code.get("vi") {
-            return &self.packs[idx].texts;
+            return Arc::clone(&self.packs[idx].texts);
         }
         self.packs
             .first()
-            .map(|p| &p.texts)
-            .unwrap_or(&self.fallback)
+            .map(|p| Arc::clone(&p.texts))
+            .unwrap_or_else(|| Arc::clone(&self.fallback))
     }
 
     fn rebuild_index(&mut self) {
@@ -462,7 +463,7 @@ fn parse_pack(code: &str, raw_json: &str) -> Result<LanguagePack, String> {
 
     Ok(LanguagePack {
         code: code.to_string(),
-        texts,
+        texts: Arc::new(texts),
     })
 }
 

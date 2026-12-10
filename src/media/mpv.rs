@@ -8,7 +8,7 @@ use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use eframe::egui;
 use libloading::Library;
@@ -266,6 +266,25 @@ unsafe impl Send for MpvCore {}
 
 impl MpvCore {
     pub fn new(lib: Arc<MpvLibrary>, rtsp_tcp: bool) -> Result<Self, MpvError> {
+        Self::new_with_options(lib, rtsp_tcp, None, false)
+    }
+
+    /// Creates a Live-View-optimized `mpv` core with CPU-tuned decoder threads and minimal
+    /// demuxer buffering to keep 9/16-camera grids smooth and low-memory.
+    pub fn new_live(
+        lib: Arc<MpvLibrary>,
+        rtsp_tcp: bool,
+        decoder_threads: usize,
+    ) -> Result<Self, MpvError> {
+        Self::new_with_options(lib, rtsp_tcp, Some(decoder_threads.max(1)), true)
+    }
+
+    fn new_with_options(
+        lib: Arc<MpvLibrary>,
+        rtsp_tcp: bool,
+        decoder_threads: Option<usize>,
+        low_latency_live: bool,
+    ) -> Result<Self, MpvError> {
         // SAFETY: `mpv_create` allocates a new uninitialized handle.
         let raw = unsafe { (lib.mpv_create)() };
         let handle = NonNull::new(raw).ok_or(MpvError::CreateFailed)?;
@@ -282,6 +301,17 @@ impl MpvCore {
         core.set_option_string("keep-open", "no")?;
         if rtsp_tcp {
             core.set_option_string("rtsp-transport", "tcp")?;
+        }
+        if let Some(threads) = decoder_threads {
+            let t = threads.to_string();
+            let _ = core.set_option_string("vd-lavc-threads", &t);
+        }
+        if low_latency_live {
+            let _ = core.set_option_string("cache", "no");
+            let _ = core.set_option_string("demuxer-max-bytes", "4MiB");
+            let _ = core.set_option_string("demuxer-max-back-bytes", "0");
+            let _ = core.set_option_string("demuxer-readahead-secs", "0.3");
+            let _ = core.set_option_string("framedrop", "vo");
         }
 
         // SAFETY: `handle` is valid and configured; `mpv_initialize` initializes the core once.
@@ -425,10 +455,34 @@ impl Drop for MpvCore {
     }
 }
 
+/// Shared repaint-coalescing state across a group of `MpvRenderContext`s (e.g. Live grid).
+pub struct RepaintPacer {
+    interval_ms: AtomicU64,
+    scheduled: AtomicBool,
+}
+
+impl RepaintPacer {
+    pub fn new(interval_ms: u64) -> Self {
+        Self {
+            interval_ms: AtomicU64::new(interval_ms),
+            scheduled: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_interval_ms(&self, interval_ms: u64) {
+        self.interval_ms.store(interval_ms, Ordering::Relaxed);
+    }
+
+    pub fn clear_scheduled(&self) {
+        self.scheduled.store(false, Ordering::Release);
+    }
+}
+
 /// Callback state shared with `mpv_render_context_set_update_callback`.
 pub struct RenderWakeupState {
     pub needs_render: AtomicBool,
     pub egui_ctx: egui::Context,
+    pub pacer: Option<Arc<RepaintPacer>>,
 }
 
 unsafe extern "C" fn mpv_update_callback(cb_ctx: *mut c_void) {
@@ -440,7 +494,18 @@ unsafe extern "C" fn mpv_update_callback(cb_ctx: *mut c_void) {
     // Per libmpv rules, we ONLY set an atomic flag and request repaint; never call mpv/GL here.
     let state = unsafe { &*cb_ctx.cast::<RenderWakeupState>() };
     state.needs_render.store(true, Ordering::Release);
-    state.egui_ctx.request_repaint();
+    if let Some(ref pacer) = state.pacer {
+        let interval = pacer.interval_ms.load(Ordering::Relaxed);
+        if interval == 0 {
+            state.egui_ctx.request_repaint();
+        } else if !pacer.scheduled.swap(true, Ordering::AcqRel) {
+            state
+                .egui_ctx
+                .request_repaint_after(std::time::Duration::from_millis(interval));
+        }
+    } else {
+        state.egui_ctx.request_repaint();
+    }
 }
 
 /// OpenGL render context bound to the UI/GL thread.
@@ -466,6 +531,26 @@ impl MpvRenderContext {
         ) -> *mut c_void,
         get_proc_address_ctx: *mut c_void,
         egui_ctx: egui::Context,
+    ) -> Result<Self, MpvError> {
+        unsafe {
+            Self::new_opengl_paced(core, get_proc_address, get_proc_address_ctx, egui_ctx, None)
+        }
+    }
+
+    /// Creates an OpenGL render context with an optional shared `RepaintPacer` to coalesce
+    /// UI repaints across many concurrent streams.
+    ///
+    /// # Safety
+    /// Must be called on the thread with the active OpenGL context.
+    pub unsafe fn new_opengl_paced(
+        core: &MpvCore,
+        get_proc_address: unsafe extern "C" fn(
+            ctx: *mut c_void,
+            name: *const c_char,
+        ) -> *mut c_void,
+        get_proc_address_ctx: *mut c_void,
+        egui_ctx: egui::Context,
+        pacer: Option<Arc<RepaintPacer>>,
     ) -> Result<Self, MpvError> {
         let mut init_params = MpvOpenGlInitParams {
             get_proc_address: Some(get_proc_address),
@@ -504,6 +589,7 @@ impl MpvRenderContext {
         let wakeup = Arc::new(RenderWakeupState {
             needs_render: AtomicBool::new(false),
             egui_ctx,
+            pacer,
         });
         let wakeup_ptr = Arc::into_raw(wakeup);
 
@@ -529,15 +615,25 @@ impl MpvRenderContext {
         frame: &eframe::Frame,
         egui_ctx: egui::Context,
     ) -> Result<Self, MpvError> {
+        Self::new_opengl_for_frame_paced(core, frame, egui_ctx, None)
+    }
+
+    pub fn new_opengl_for_frame_paced(
+        core: &MpvCore,
+        frame: &eframe::Frame,
+        egui_ctx: egui::Context,
+        pacer: Option<Arc<RepaintPacer>>,
+    ) -> Result<Self, MpvError> {
         let gl_ctx = frame.gl().cloned().ok_or(MpvError::CreateFailed)?;
         let gl_ptr: *const eframe::glow::Context = Arc::as_ptr(&gl_ctx);
         // SAFETY: Called on the active UI/GL thread with a live `glow::Context`.
         unsafe {
-            Self::new_opengl(
+            Self::new_opengl_paced(
                 core,
                 gl_proc_address_resolver,
                 gl_ptr.cast_mut().cast(),
                 egui_ctx,
+                pacer,
             )
         }
     }

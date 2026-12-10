@@ -827,7 +827,7 @@ impl AppController {
         self.runtime.spawn(async move {
             let mut any_updated = false;
             for device_id in device_ids {
-                match mgr.discover_device(device_id).await {
+                match mgr.sync_device_background(device_id).await {
                     Ok(_report) => {
                         let _ = tx.send(AppEvent::ConnectionTested {
                             device_id: Some(device_id),

@@ -224,8 +224,8 @@ impl HikViewApp {
         }
     }
 
-    fn t(&self) -> i18n::Texts {
-        self.i18n.get(&self.controller.settings.ui_language).clone()
+    fn t(&self) -> Arc<i18n::Texts> {
+        self.i18n.get(&self.controller.settings.ui_language)
     }
 
     fn apply_language_fonts(&self, ctx: &egui::Context) {

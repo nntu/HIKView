@@ -365,6 +365,98 @@ impl DeviceManager {
         Ok(report)
     }
 
+    /// Lightweight background sync for startup: skips fetching static `deviceInfo` and
+    /// `Streaming/channels` when already cached in SQLite, only refreshing channel names/status.
+    pub async fn sync_device_background(
+        &self,
+        device_id: Uuid,
+    ) -> Result<DiscoveryReport, DeviceError> {
+        let gen_counter = self.generation_counter(device_id);
+        let start_gen = gen_counter.load(Ordering::SeqCst);
+
+        let dek = self.dek.clone();
+        let (device, password, has_cached_cams) = self
+            .db
+            .execute(move |conn| {
+                let dev = repositories::get_device(conn, device_id)?
+                    .ok_or(StorageError::NotFound("device"))?;
+                let pw = repositories::get_device_password(conn, device_id, &dek)?;
+                let cams = repositories::list_cameras_for_device(conn, device_id)?;
+                Ok((dev, pw, !cams.is_empty()))
+            })
+            .await?;
+
+        let _permit = self
+            .discovery_semaphore
+            .acquire()
+            .await
+            .map_err(|_| DeviceError::StaleResponse)?;
+
+        let isapi_scheme = match device.http_scheme {
+            HttpScheme::Http => IsapiScheme::Http,
+            HttpScheme::Https => IsapiScheme::Https,
+        };
+        let endpoint = IsapiEndpoint::new(isapi_scheme, &device.host, device.http_port)?;
+        let client = IsapiClient::new(endpoint, &device.username, password)?;
+
+        let has_static_info =
+            device.model.is_some() && device.serial.is_some() && device.firmware.is_some();
+        let device_info = if has_static_info {
+            DeviceInfo {
+                device_name: Some(device.name.clone()),
+                device_type: None,
+                model: device.model.clone(),
+                serial_number: device.serial.clone(),
+                firmware_version: device.firmware.clone(),
+                firmware_released_date: None,
+                mac_address: None,
+            }
+        } else {
+            let info = client.get_device_info().await?;
+            if gen_counter.load(Ordering::SeqCst) != start_gen {
+                return Err(DeviceError::StaleResponse);
+            }
+            let info_for_db = info.clone();
+            self.db
+                .execute(move |conn| {
+                    repositories::update_device_info_only(conn, device_id, &info_for_db)
+                })
+                .await?;
+            info
+        };
+
+        let fetch_streaming = !has_cached_cams || device.last_successful_sync.is_none();
+        let report = client
+            .discover_cameras_with_options(device_info, fetch_streaming)
+            .await?;
+
+        if gen_counter.load(Ordering::SeqCst) != start_gen {
+            return Err(DeviceError::StaleResponse);
+        }
+
+        let info_clone = report.device_info.clone();
+        let cams_clone = report.cameras.clone();
+        let complete = report.complete;
+        let cam_count = cams_clone.len();
+
+        self.db
+            .execute(move |conn| {
+                if !has_static_info {
+                    repositories::update_device_sync_metadata(
+                        conn,
+                        device_id,
+                        &info_clone,
+                        cam_count,
+                    )?;
+                }
+                repositories::reconcile_discovered_cameras(conn, device_id, &cams_clone, complete)?;
+                Ok(())
+            })
+            .await?;
+
+        Ok(report)
+    }
+
     pub fn cancel_device_operations(&self, device_id: Uuid) {
         self.bump_generation(device_id);
     }

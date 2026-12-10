@@ -363,19 +363,31 @@ impl IsapiClient {
         &self,
         device_info: DeviceInfo,
     ) -> Result<DiscoveryReport, ProviderError> {
+        self.discover_cameras_with_options(device_info, true).await
+    }
+
+    /// Runs ISAPI channel/stream discovery with optional skipping of static `Streaming/channels`
+    /// during lightweight background name/status syncs.
+    pub async fn discover_cameras_with_options(
+        &self,
+        device_info: DeviceInfo,
+        fetch_streaming_channels: bool,
+    ) -> Result<DiscoveryReport, ProviderError> {
         let mut warnings = Vec::new();
         let mut complete = true;
 
         let model_label = device_info.formatted_model();
         let fw_label = device_info.formatted_firmware();
-        tracing::info!(
-            host = %self.endpoint.host,
-            device_name = device_info.device_name.as_deref().unwrap_or("-"),
-            model = model_label.as_deref().unwrap_or("-"),
-            firmware = fw_label.as_deref().unwrap_or("-"),
-            serial = device_info.serial_number.as_deref().unwrap_or("-"),
-            "ISAPI device info probed"
-        );
+        if fetch_streaming_channels {
+            tracing::info!(
+                host = %self.endpoint.host,
+                device_name = device_info.device_name.as_deref().unwrap_or("-"),
+                model = model_label.as_deref().unwrap_or("-"),
+                firmware = fw_label.as_deref().unwrap_or("-"),
+                serial = device_info.serial_number.as_deref().unwrap_or("-"),
+                "ISAPI device info probed"
+            );
+        }
 
         let proxy_channels = match self.get_input_proxy_channels().await {
             Ok(ch) => Some(ch),
@@ -401,28 +413,34 @@ impl IsapiClient {
             }
         };
 
-        let streaming_channels = match self.get_streaming_channels().await {
-            Ok(st) => st,
-            Err(ProviderError::Auth) if proxy_channels.as_ref().is_none_or(|c| c.is_empty()) => {
-                return Err(ProviderError::Auth);
+        let streaming_channels = if fetch_streaming_channels || proxy_channels.is_none() {
+            match self.get_streaming_channels().await {
+                Ok(st) => st,
+                Err(ProviderError::Auth)
+                    if proxy_channels.as_ref().is_none_or(|c| c.is_empty()) =>
+                {
+                    return Err(ProviderError::Auth);
+                }
+                Err(ProviderError::Permission)
+                    if proxy_channels.as_ref().is_none_or(|c| c.is_empty()) =>
+                {
+                    return Err(ProviderError::Permission);
+                }
+                Err(err) => {
+                    complete = false;
+                    tracing::warn!(
+                        host = %self.endpoint.host,
+                        model = model_label.as_deref().unwrap_or("-"),
+                        firmware = fw_label.as_deref().unwrap_or("-"),
+                        error = %err,
+                        "Streaming/channels unavailable on this device/firmware; continuing with InputProxy metadata"
+                    );
+                    warnings.push(format!("Streaming/channels failed: {err}"));
+                    Vec::new()
+                }
             }
-            Err(ProviderError::Permission)
-                if proxy_channels.as_ref().is_none_or(|c| c.is_empty()) =>
-            {
-                return Err(ProviderError::Permission);
-            }
-            Err(err) => {
-                complete = false;
-                tracing::warn!(
-                    host = %self.endpoint.host,
-                    model = model_label.as_deref().unwrap_or("-"),
-                    firmware = fw_label.as_deref().unwrap_or("-"),
-                    error = %err,
-                    "Streaming/channels unavailable on this device/firmware; continuing with InputProxy metadata"
-                );
-                warnings.push(format!("Streaming/channels failed: {err}"));
-                Vec::new()
-            }
+        } else {
+            Vec::new()
         };
 
         if proxy_channels.is_none() && streaming_channels.is_empty() {
