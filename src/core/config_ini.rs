@@ -239,6 +239,82 @@ pub fn load_telemetry_ini(data_dir: &Path) -> TelemetryIniConfig {
     TelemetryIniConfig::default()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseIniConfig {
+    /// Number of concurrent read-only SQLite connections in the local read pool (1..=16).
+    pub read_pool_size: usize,
+    /// When true, opens `hikview.db` in read-only mode (for shared multi-viewer deployments).
+    pub read_only: bool,
+}
+
+impl Default for DatabaseIniConfig {
+    fn default() -> Self {
+        Self {
+            read_pool_size: 4,
+            read_only: false,
+        }
+    }
+}
+
+/// Parses `[database]` `read_pool_size` and `read_only` from an INI string.
+pub fn parse_database_ini(content: &str) -> DatabaseIniConfig {
+    let mut cfg = DatabaseIniConfig::default();
+    let mut section = String::new();
+    for raw_line in content.lines() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        if section == "database"
+            && let Some((key, val)) = line.split_once('=')
+        {
+            let key = key.trim().to_ascii_lowercase();
+            let val = val.trim().trim_matches('"').trim_matches('\'');
+            match key.as_str() {
+                "read_pool_size" => {
+                    if let Ok(v) = val.parse::<usize>() {
+                        cfg.read_pool_size = v.clamp(1, 16);
+                    }
+                }
+                "read_only" => {
+                    cfg.read_only = val.eq_ignore_ascii_case("true")
+                        || val == "1"
+                        || val.eq_ignore_ascii_case("yes");
+                }
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+pub fn load_database_ini(data_dir: &Path) -> DatabaseIniConfig {
+    let mut cfg = DatabaseIniConfig::default();
+    for path in find_config_ini_candidates(data_dir) {
+        if path.is_file()
+            && let Ok(content) = std::fs::read_to_string(&path)
+        {
+            cfg = parse_database_ini(&content);
+            break;
+        }
+    }
+    if let Ok(v) = std::env::var("HIKVIEW_DB_READ_POOL_SIZE")
+        && let Ok(parsed) = v.trim().parse::<usize>()
+    {
+        cfg.read_pool_size = parsed.clamp(1, 16);
+    }
+    if let Ok(v) = std::env::var("HIKVIEW_DB_READ_ONLY") {
+        let val = v.trim();
+        cfg.read_only =
+            val.eq_ignore_ascii_case("true") || val == "1" || val.eq_ignore_ascii_case("yes");
+    }
+    cfg
+}
+
 pub fn save_ui_language_ini(data_dir: &Path, lang: &str) -> Result<PathBuf, std::io::Error> {
     let candidates = find_config_ini_candidates(data_dir);
     let target = candidates

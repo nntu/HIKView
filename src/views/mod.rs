@@ -237,10 +237,7 @@ impl ViewManager {
     }
 
     pub async fn list_views(&self) -> Result<Vec<View>, ViewError> {
-        Ok(self
-            .db
-            .execute(|conn| repositories::list_views(conn))
-            .await?)
+        Ok(self.db.read(repositories::list_views).await?)
     }
 
     pub async fn save_draft(&self, draft: &ViewDraft) -> Result<View, ViewError> {
@@ -301,10 +298,7 @@ impl ViewManager {
     }
 
     pub async fn get_settings(&self) -> Result<AppSettings, ViewError> {
-        Ok(self
-            .db
-            .execute(|conn| repositories::get_app_settings(conn))
-            .await?)
+        Ok(self.db.read(repositories::get_app_settings).await?)
     }
 
     pub async fn set_startup_view(

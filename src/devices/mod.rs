@@ -95,7 +95,7 @@ impl DeviceManager {
     ) -> Result<Vec<DeviceTreeGroup>, DeviceError> {
         let (devices, cameras) = self
             .db
-            .execute(|conn| {
+            .read(|conn| {
                 let devs = repositories::list_devices(conn)?;
                 let cams = repositories::list_all_cameras(conn)?;
                 Ok((devs, cams))
@@ -144,7 +144,7 @@ impl DeviceManager {
     ) -> Result<Vec<(Uuid, String)>, DeviceError> {
         Ok(self
             .db
-            .execute(move |conn| repositories::affected_views_for_device(conn, device_id))
+            .read(move |conn| repositories::affected_views_for_device(conn, device_id))
             .await?)
     }
 
@@ -209,7 +209,7 @@ impl DeviceManager {
         let dek = self.dek.clone();
         let (camera, device, password) = self
             .db
-            .execute(move |conn| {
+            .read(move |conn| {
                 let cam = repositories::get_camera(conn, camera_id)?
                     .ok_or(StorageError::NotFound("camera"))?;
                 let dev = repositories::get_device(conn, cam.device_id)?
@@ -263,7 +263,7 @@ impl DeviceManager {
         let dek = self.dek.clone();
         let (device, password) = self
             .db
-            .execute(move |conn| {
+            .read(move |conn| {
                 let dev = repositories::get_device(conn, device_id)?
                     .ok_or(StorageError::NotFound("device"))?;
                 let pw = repositories::get_device_password(conn, device_id, &dek)?;
@@ -299,7 +299,7 @@ impl DeviceManager {
         let dek = self.dek.clone();
         let (device, password) = self
             .db
-            .execute(move |conn| {
+            .read(move |conn| {
                 let dev = repositories::get_device(conn, device_id)?
                     .ok_or(StorageError::NotFound("device"))?;
                 let pw = repositories::get_device_password(conn, device_id, &dek)?;
@@ -377,7 +377,7 @@ impl DeviceManager {
         let dek = self.dek.clone();
         let (device, password, has_cached_cams) = self
             .db
-            .execute(move |conn| {
+            .read(move |conn| {
                 let dev = repositories::get_device(conn, device_id)?
                     .ok_or(StorageError::NotFound("device"))?;
                 let pw = repositories::get_device_password(conn, device_id, &dek)?;

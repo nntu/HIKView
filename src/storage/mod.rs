@@ -3,11 +3,14 @@
 pub mod repositories;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use rusqlite::Connection;
 use rusqlite::backup::Backup;
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -48,6 +51,9 @@ pub enum StorageError {
 
     #[error("database worker channel closed")]
     WorkerClosed,
+
+    #[error("database is opened in read-only shared mode")]
+    ReadOnly,
 }
 
 const LATEST_SCHEMA_VERSION: i64 = 4;
@@ -64,6 +70,38 @@ pub fn open_and_migrate(path: &Path) -> Result<Connection, StorageError> {
     configure_connection(&conn)?;
     apply_migrations(&mut conn)?;
     tracing::info!(db = %path.display(), "SQLite database opened and migrated");
+    Ok(conn)
+}
+
+/// Opens an existing SQLite database in read-only mode (for shared multi-viewer deployments).
+pub fn open_read_only(path: &Path) -> Result<Connection, StorageError> {
+    let conn = open_read_only_conn(path)?;
+    let version = read_schema_version(&conn)?;
+    if version == 0 {
+        return Err(StorageError::CorruptData(
+            "database schema is not initialized (cannot initialize in read-only mode)".to_string(),
+        ));
+    }
+    if version > LATEST_SCHEMA_VERSION {
+        return Err(StorageError::SchemaTooNew {
+            found: version,
+            supported: LATEST_SCHEMA_VERSION,
+        });
+    }
+    tracing::info!(db = %path.display(), schema_version = version, "SQLite database opened in read-only shared mode");
+    Ok(conn)
+}
+
+fn open_read_only_conn(path: &Path) -> Result<Connection, StorageError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 10000;
+         PRAGMA foreign_keys = ON;
+         PRAGMA query_only = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -8192;",
+    )?;
     Ok(conn)
 }
 
@@ -93,12 +131,45 @@ pub fn backup_database(src: &Connection, dest_path: &Path) -> Result<(), Storage
     Ok(())
 }
 
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.code == ErrorCode::DatabaseBusy || e.code == ErrorCode::DatabaseLocked
+    )
+}
+
+fn retry_on_busy<T, F>(mut op: F) -> Result<T, StorageError>
+where
+    F: FnMut() -> Result<T, rusqlite::Error>,
+{
+    let mut attempts = 0_u32;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_sqlite_busy(&e) && attempts < 10 => {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(25 * u64::from(attempts)));
+            }
+            Err(e) => return Err(StorageError::Sqlite(e)),
+        }
+    }
+}
+
 fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+        "PRAGMA busy_timeout = 10000;
+         PRAGMA foreign_keys = ON;",
+    )?;
+
+    let current_mode: String =
+        retry_on_busy(|| conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)))?;
+    if !current_mode.eq_ignore_ascii_case("wal") {
+        retry_on_busy(|| conn.execute_batch("PRAGMA journal_mode = WAL;"))?;
+    }
+
+    conn.execute_batch(
+        "PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -16384;
          PRAGMA mmap_size = 67108864;",
@@ -106,71 +177,99 @@ fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
+fn read_schema_version(conn: &Connection) -> Result<i64, StorageError> {
     let has_migrations_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
         [],
         |row| row.get(0),
     )?;
 
-    let current_version: i64 = if has_migrations_table {
-        conn.query_row(
+    if has_migrations_table {
+        Ok(conn.query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
             [],
             |row| row.get(0),
-        )?
+        )?)
     } else {
-        0
-    };
+        Ok(0)
+    }
+}
 
-    if current_version > LATEST_SCHEMA_VERSION {
+fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
+    let initial_version = retry_on_busy(|| {
+        read_schema_version(conn).map_err(|e| match e {
+            StorageError::Sqlite(se) => se,
+            other => rusqlite::Error::ToSqlConversionFailure(Box::new(other)),
+        })
+    })?;
+
+    if initial_version > LATEST_SCHEMA_VERSION {
         return Err(StorageError::SchemaTooNew {
-            found: current_version,
+            found: initial_version,
             supported: LATEST_SCHEMA_VERSION,
         });
     }
-
-    if current_version < 1 {
-        let tx = conn.transaction()?;
-        tx.execute_batch(MIGRATION_0001)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
-            [1_i64],
-        )?;
-        tx.commit()?;
+    if initial_version == LATEST_SCHEMA_VERSION {
+        return Ok(());
     }
 
-    if current_version < 2 {
-        let tx = conn.transaction()?;
-        tx.execute_batch(MIGRATION_0002)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
-            [2_i64],
-        )?;
-        tx.commit()?;
-    }
+    // Acquire IMMEDIATE lock only when migrations are actually needed so concurrent viewers don't contend.
+    retry_on_busy(|| conn.execute_batch("BEGIN IMMEDIATE;"))?;
 
-    if current_version < 3 {
-        let tx = conn.transaction()?;
-        tx.execute_batch(MIGRATION_0003)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
-            [3_i64],
-        )?;
-        tx.commit()?;
-    }
+    let migration_result: Result<(), StorageError> = (|| {
+        let current_version = read_schema_version(conn)?;
+        if current_version > LATEST_SCHEMA_VERSION {
+            return Err(StorageError::SchemaTooNew {
+                found: current_version,
+                supported: LATEST_SCHEMA_VERSION,
+            });
+        }
 
-    if current_version < 4 {
-        let tx = conn.transaction()?;
-        tx.execute_batch(MIGRATION_0004)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
-            [4_i64],
-        )?;
-        tx.commit()?;
-    }
+        if current_version < 1 {
+            conn.execute_batch(MIGRATION_0001)?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
+                [1_i64],
+            )?;
+        }
 
-    Ok(())
+        if current_version < 2 {
+            conn.execute_batch(MIGRATION_0002)?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
+                [2_i64],
+            )?;
+        }
+
+        if current_version < 3 {
+            conn.execute_batch(MIGRATION_0003)?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
+                [3_i64],
+            )?;
+        }
+
+        if current_version < 4 {
+            conn.execute_batch(MIGRATION_0004)?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
+                [4_i64],
+            )?;
+        }
+
+        Ok(())
+    })();
+
+    match migration_result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
 }
 
 type DbTask = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
@@ -180,14 +279,84 @@ enum WorkerMsg {
     Shutdown,
 }
 
-/// Single dedicated database worker owning the SQLite `Connection`.
+/// Pool of read-only SQLite connections for concurrent non-blocking reads under WAL/shared mode.
+struct ReadPool {
+    slots: Vec<Mutex<Connection>>,
+    next_idx: AtomicUsize,
+}
+
+impl ReadPool {
+    fn open(path: &Path, size: usize) -> Result<Self, StorageError> {
+        let count = size.clamp(1, 16);
+        let mut slots = Vec::with_capacity(count);
+        for _ in 0..count {
+            slots.push(Mutex::new(open_read_only_conn(path)?));
+        }
+        Ok(Self {
+            slots,
+            next_idx: AtomicUsize::new(0),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn with_conn<F, T>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StorageError>,
+    {
+        let len = self.slots.len();
+        let start = self.next_idx.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if let Ok(guard) = self.slots[idx].try_lock() {
+                return f(&guard);
+            }
+        }
+        let guard = self.slots[start]
+            .lock()
+            .map_err(|_| StorageError::CorruptData("read pool mutex poisoned".to_string()))?;
+        f(&guard)
+    }
+}
+
+/// Database worker with a single serialized writer and an optional concurrent multi-reader pool.
 pub struct DbWorker {
     tx: SyncSender<WorkerMsg>,
     handle: Option<JoinHandle<()>>,
+    read_pool: Option<Arc<ReadPool>>,
+    read_only: bool,
 }
 
 impl DbWorker {
-    pub fn start(mut conn: Connection) -> Self {
+    /// Starts a single-connection worker (used for in-memory test DBs without a file path).
+    pub fn start(conn: Connection) -> Self {
+        Self::start_internal(conn, None, false)
+    }
+
+    /// Starts a database worker backed by a concurrent multi-reader pool for file-based DBs.
+    pub fn start_with_pool(
+        conn: Connection,
+        db_path: &Path,
+        read_pool_size: usize,
+        read_only: bool,
+    ) -> Result<Self, StorageError> {
+        let pool = Arc::new(ReadPool::open(db_path, read_pool_size)?);
+        tracing::info!(
+            db = %db_path.display(),
+            readers = pool.len(),
+            read_only,
+            "SQLite multi-reader pool initialized"
+        );
+        Ok(Self::start_internal(conn, Some(pool), read_only))
+    }
+
+    fn start_internal(
+        mut conn: Connection,
+        read_pool: Option<Arc<ReadPool>>,
+        read_only: bool,
+    ) -> Self {
         let (tx, rx): (SyncSender<WorkerMsg>, Receiver<WorkerMsg>) = mpsc::sync_channel(64);
         let handle = thread::Builder::new()
             .name("hikview-db-worker".to_string())
@@ -204,15 +373,55 @@ impl DbWorker {
         Self {
             tx,
             handle: Some(handle),
+            read_pool,
+            read_only,
         }
     }
 
-    /// Executes a synchronous closure on the DB worker thread and returns its result.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn read_pool_size(&self) -> usize {
+        self.read_pool.as_ref().map_or(1, |p| p.len())
+    }
+
+    /// Executes a read-only closure concurrently using the multi-reader pool (non-blocking for writers).
+    pub async fn read<F, T>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,
+        T: Send + 'static,
+    {
+        if let Some(pool) = &self.read_pool {
+            let pool = Arc::clone(pool);
+            return tokio::task::spawn_blocking(move || pool.with_conn(f))
+                .await
+                .map_err(|_| StorageError::WorkerClosed)?;
+        }
+        self.execute(move |conn| f(conn)).await
+    }
+
+    /// Blocking read-only helper using the multi-reader pool when available.
+    pub fn read_blocking<F, T>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StorageError> + Send + 'static,
+        T: Send + 'static,
+    {
+        if let Some(pool) = &self.read_pool {
+            return pool.with_conn(f);
+        }
+        self.execute_blocking(move |conn| f(conn))
+    }
+
+    /// Executes a synchronous write/mutation closure on the dedicated DB writer thread.
     pub async fn execute<F, T>(&self, f: F) -> Result<T, StorageError>
     where
         F: FnOnce(&mut Connection) -> Result<T, StorageError> + Send + 'static,
         T: Send + 'static,
     {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
         let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
         let task: DbTask = Box::new(move |conn| {
             let _ = resp_tx.send(f(conn));
@@ -223,12 +432,15 @@ impl DbWorker {
         resp_rx.await.map_err(|_| StorageError::WorkerClosed)?
     }
 
-    /// Blocking helper for synchronous startup/teardown paths.
+    /// Blocking write/mutation helper for synchronous startup/teardown paths.
     pub fn execute_blocking<F, T>(&self, f: F) -> Result<T, StorageError>
     where
         F: FnOnce(&mut Connection) -> Result<T, StorageError> + Send + 'static,
         T: Send + 'static,
     {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
         let (resp_tx, resp_rx) = mpsc::sync_channel(1);
         let task: DbTask = Box::new(move |conn| {
             let _ = resp_tx.send(f(conn));
@@ -676,5 +888,114 @@ mod tests {
                 && cam_plan.contains("idx_cam_telemetry_eval_covering"),
             "expected covering index on camera_telemetry_samples, got: {cam_plan}"
         );
+    }
+
+    #[test]
+    fn multi_reader_pool_allows_concurrent_reads_while_writer_exists() {
+        let dir = TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("hikview.db");
+        let conn = open_and_migrate(&db_path).expect("open and migrate");
+        let dek = DataEncryptionKey::generate();
+        let db = Arc::new(
+            DbWorker::start_with_pool(conn, &db_path, 4, false).expect("start with read pool"),
+        );
+        assert_eq!(db.read_pool_size(), 4);
+        assert!(!db.is_read_only());
+
+        let dev_id = Uuid::new_v4();
+        db.upsert_device_blocking(
+            DeviceUpsert {
+                id: dev_id,
+                name: "Shared NVR".to_string(),
+                host: "10.0.0.10".to_string(),
+                http_scheme: HttpScheme::Http,
+                http_port: 80,
+                rtsp_port: 554,
+                username: "viewer".to_string(),
+                password: Some(SecretString::from("pw123".to_string())),
+                enabled: true,
+            },
+            dek,
+        )
+        .expect("seed device");
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let db_clone = Arc::clone(&db);
+            handles.push(thread::spawn(move || {
+                for _ in 0..20 {
+                    let devs = db_clone
+                        .read_blocking(repositories::list_devices)
+                        .expect("concurrent read");
+                    assert_eq!(devs.len(), 1);
+                    assert_eq!(devs[0].id, dev_id);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("reader thread join");
+        }
+    }
+
+    #[test]
+    fn read_only_mode_allows_reads_and_blocks_writes() {
+        let dir = TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("hikview.db");
+        {
+            let conn = open_and_migrate(&db_path).expect("init db");
+            let dek = DataEncryptionKey::generate();
+            let db = DbWorker::start_with_pool(conn, &db_path, 2, false).expect("rw worker");
+            db.upsert_device_blocking(
+                DeviceUpsert {
+                    id: Uuid::new_v4(),
+                    name: "NVR-RO".to_string(),
+                    host: "10.0.0.20".to_string(),
+                    http_scheme: HttpScheme::Http,
+                    http_port: 80,
+                    rtsp_port: 554,
+                    username: "viewer".to_string(),
+                    password: None,
+                    enabled: true,
+                },
+                dek,
+            )
+            .expect("seed device");
+        }
+
+        let ro_conn = open_read_only(&db_path).expect("open read-only");
+        let ro_db = DbWorker::start_with_pool(ro_conn, &db_path, 4, true).expect("ro worker");
+        assert!(ro_db.is_read_only());
+
+        let devs = ro_db
+            .read_blocking(repositories::list_devices)
+            .expect("read in read-only mode");
+        assert_eq!(devs.len(), 1);
+
+        let write_err = ro_db
+            .execute_blocking(|c| {
+                c.execute("DELETE FROM devices", [])?;
+                Ok(())
+            })
+            .expect_err("write must fail in read-only mode");
+        assert!(matches!(write_err, StorageError::ReadOnly));
+    }
+
+    #[test]
+    fn multi_instance_open_and_migrate_concurrent_startup() {
+        let dir = TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("hikview.db");
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = db_path.clone();
+            handles.push(thread::spawn(move || {
+                let conn = open_and_migrate(&p).expect("concurrent open_and_migrate");
+                let devs = repositories::list_devices(&conn).expect("query after migrate");
+                assert!(devs.is_empty());
+            }));
+        }
+        for h in handles {
+            h.join().expect("startup thread join");
+        }
     }
 }

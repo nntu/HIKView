@@ -32,7 +32,7 @@ use crate::security::key_manager::{
     reset_automatic_key_explicit, save_automatic_key_from_dek,
 };
 use crate::storage::repositories::CryptoMode;
-use crate::storage::{DbWorker, backup_database, open_and_migrate, repositories};
+use crate::storage::{DbWorker, backup_database, open_and_migrate, open_read_only, repositories};
 use crate::views::{ViewDraft, ViewManager};
 
 pub enum AppEvent {
@@ -115,13 +115,24 @@ impl AppController {
         let db_path = data_dir.join("hikview.db");
         let key_path = data_dir.join("master.key");
 
-        let conn = open_and_migrate(&db_path).map_err(|e| format!("Database init failed: {e}"))?;
+        let db_cfg = crate::core::config_ini::load_database_ini(&data_dir);
+        let (conn, is_read_only) = if db_cfg.read_only {
+            let c = open_read_only(&db_path)
+                .map_err(|e| format!("Database read-only init failed: {e}"))?;
+            (c, true)
+        } else {
+            let c = open_and_migrate(&db_path).map_err(|e| format!("Database init failed: {e}"))?;
+            (c, false)
+        };
         let has_creds = repositories::has_any_encrypted_credentials(&conn)
             .map_err(|e| format!("Database check failed: {e}"))?;
         let crypto_meta = repositories::get_crypto_metadata(&conn)
             .map_err(|e| format!("Crypto metadata check failed: {e}"))?;
 
-        let db = Arc::new(DbWorker::start(conn));
+        let db = Arc::new(
+            DbWorker::start_with_pool(conn, &db_path, db_cfg.read_pool_size, is_read_only)
+                .map_err(|e| format!("Database reader pool init failed: {e}"))?,
+        );
         let view_manager = Arc::new(ViewManager::new(db.clone()));
         let runtime = Runtime::new().map_err(|e| format!("Failed to start tokio runtime: {e}"))?;
 
@@ -142,18 +153,25 @@ impl AppController {
         } else {
             match load_or_create_automatic_key(&key_path, has_creds) {
                 Ok(dek) => {
-                    let dek_clone = dek.clone();
-                    let _ = db.execute_blocking(move |c| {
-                        repositories::upsert_crypto_metadata_automatic(c, &dek_clone)
-                    });
+                    if !db.is_read_only() {
+                        let dek_clone = dek.clone();
+                        let _ = db.execute_blocking(move |c| {
+                            repositories::upsert_crypto_metadata_automatic(c, &dek_clone)
+                        });
+                    }
                     let mgr = Arc::new(DeviceManager::new(db.clone(), dek.clone()));
+                    let mode_suffix = if db.is_read_only() {
+                        " [Read-Only Shared]"
+                    } else {
+                        ""
+                    };
                     (
                         CryptoMode::Automatic,
                         false,
                         Some(dek),
                         Some(mgr),
                         None,
-                        format!("Ready (DB: {})", db_path.display()),
+                        format!("Ready (DB: {}{})", db_path.display(), mode_suffix),
                     )
                 }
                 Err(KeyManagerError::KeyMissing(p)) => (
@@ -217,7 +235,7 @@ impl AppController {
     }
 
     fn load_initial_offline_state(&mut self) {
-        let res = self.db.execute_blocking(|conn| {
+        let res = self.db.read_blocking(|conn| {
             let devs = repositories::list_devices(conn)?;
             let cams = repositories::list_all_cameras(conn)?;
             let views = repositories::list_views(conn)?;
@@ -289,7 +307,7 @@ impl AppController {
     pub fn decrypt_password_for_device(&self, device_id: Uuid) -> Option<SecretString> {
         let dek = self.dek.clone()?;
         self.db
-            .execute_blocking(move |conn| repositories::get_device_password(conn, device_id, &dek))
+            .read_blocking(move |conn| repositories::get_device_password(conn, device_id, &dek))
             .ok()
     }
 
@@ -622,6 +640,9 @@ impl AppController {
             });
         }
 
+        if self.db.is_read_only() {
+            return;
+        }
         let db = Arc::clone(&self.db);
         let interval = interval_secs.max(1) as i64;
         self.runtime.spawn(async move {
@@ -646,6 +667,9 @@ impl AppController {
         &self,
         retention_days: u64,
     ) -> Result<(usize, usize), String> {
+        if self.db.is_read_only() {
+            return Ok((0, 0));
+        }
         let cutoff =
             (chrono::Utc::now() - chrono::Duration::days(retention_days as i64)).to_rfc3339();
         self.db
@@ -656,6 +680,9 @@ impl AppController {
     }
 
     pub fn rollup_and_purge_telemetry_async(&self, retention_days: u64) {
+        if self.db.is_read_only() {
+            return;
+        }
         let cutoff =
             (chrono::Utc::now() - chrono::Duration::days(retention_days as i64)).to_rfc3339();
         let db = Arc::clone(&self.db);
@@ -672,7 +699,7 @@ impl AppController {
     ) -> Result<repositories::TelemetryEvaluationReport, String> {
         let since = (chrono::Utc::now() - chrono::Duration::hours(hours.max(1))).to_rfc3339();
         self.db
-            .execute_blocking(move |conn| {
+            .read_blocking(move |conn| {
                 let (system, cameras) = repositories::query_telemetry_evaluation(conn, &since)?;
                 let nvrs = repositories::summarize_nvr_evaluations(&cameras);
                 Ok(repositories::TelemetryEvaluationReport {
@@ -692,7 +719,7 @@ impl AppController {
         let dest_clone = dest.clone();
         match self
             .db
-            .execute_blocking(move |conn| backup_database(conn, &dest_clone))
+            .read_blocking(move |conn| backup_database(conn, &dest_clone))
         {
             Ok(()) => {
                 self.status_line = format!("Backup saved: {}", dest.display());
@@ -1276,7 +1303,7 @@ impl AppController {
     pub fn unlock_with_master_password(&mut self, password: SecretString) -> Result<(), String> {
         let meta = self
             .db
-            .execute_blocking(|conn| repositories::get_crypto_metadata(conn))
+            .read_blocking(repositories::get_crypto_metadata)
             .map_err(|e| format!("Database error: {e}"))?
             .ok_or_else(|| "Missing crypto metadata".to_string())?;
 
@@ -1350,7 +1377,7 @@ impl AppController {
         }
         let meta = self
             .db
-            .execute_blocking(|conn| repositories::get_crypto_metadata(conn))
+            .read_blocking(repositories::get_crypto_metadata)
             .map_err(|e| format!("Database error: {e}"))?
             .ok_or_else(|| "Missing crypto metadata".to_string())?;
         let (Some(wrapped), Some(nonce), Some(salt), Some(params_json)) = (
@@ -1391,7 +1418,7 @@ impl AppController {
     pub fn disable_secure_mode(&mut self, current_password: SecretString) -> Result<(), String> {
         let meta = self
             .db
-            .execute_blocking(|conn| repositories::get_crypto_metadata(conn))
+            .read_blocking(repositories::get_crypto_metadata)
             .map_err(|e| format!("Database error: {e}"))?
             .ok_or_else(|| "Missing crypto metadata".to_string())?;
         let (Some(wrapped), Some(nonce), Some(salt), Some(params_json)) = (
